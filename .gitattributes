@@ -1,0 +1,5 @@
+# Append-only decisions log: two PRs that each add an entry merge both, by date, one blank line
+# apart, instead of conflicting on a rebase; one entry edited on both sides still conflicts
+# (devkit/bin/_gitattributes_lib.sh; devkit/bin/hooks_check.sh --fix sets the driver). Kept by
+# devkit's docs_check.
+docs/decisions.md merge=devkit-decisions

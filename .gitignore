@@ -1,0 +1,25 @@
+# Environment (secrets); .env.example is the documented template
+.env
+
+# Claude Code: only the root settings.json is shared; a session started in a subdirectory
+# creates its own .claude/, ignored too. Covers agent worktrees (.claude/worktrees/).
+**/.claude/*
+!/.claude/settings.json
+
+# Tool output: build/ (coverage, test reports).
+# Anchored, so a source directory named build/ anywhere else stays tracked.
+/build/
+
+# OS
+.DS_Store
+
+# devkit, materialized from .devkit-rev by .devkit-bootstrap.sh (never tracked), and the
+# bootstrap's lock and swap temporaries a killed run leaves beside it
+/devkit/
+/devkit.*
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

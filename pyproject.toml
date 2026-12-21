@@ -1,0 +1,41 @@
+[project]
+name = "mcp-core"
+version = "0.1.0"
+description = "The framework-free core of an MCP server with OAuth: the wire, CIMD clients, the token request and a hardened fetch."
+readme = "README.md"
+requires-python = ">=3.13"
+# A library: consumers resolve these with their own pins, so only mcp-types is exact (its models
+# ARE the wire, and a new version is a protocol change taken on purpose; decisions 2026-12-21).
+dependencies = [
+    "mcp-types==2.3.0",
+    "pydantic>=2.11,<3",
+    # outbound.py's pinned fetch (SNI to a checked address, no redirects) and its CA bundle.
+    "urllib3>=2.5,<3",
+    "certifi>=2025.1.31",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "time-machine>=3.5",  # devkit clock shift (GATE_JOBS_CLOCK)
+    "ruff>=0.11",
+    "complexipy>=8",
+    # The official SDK, for the interop test (issue #3). Never imported by mcp_core: it would
+    # make the SDK a runtime dependency (tests/unit/test_imports.py).
+    "mcp==2.3.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.10,<0.11"]
+build-backend = "uv_build"
+
+# The shared base (target py313, 100 columns, E F I N W UP) is devkit's; only what names this
+# project's own code lives here (devkit/lint/README.md).
+[tool.ruff]
+extend = "devkit/lint/ruff.toml"
+
+[tool.ruff.lint.isort]
+known-first-party = ["mcp_core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

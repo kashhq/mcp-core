@@ -5,16 +5,26 @@ catch-all. The endpoint's own rules are test_endpoint.py's."""
 
 import asyncio
 import json
+import math
 from collections.abc import AsyncIterator
 
 import httpx2
 import pytest
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from starlette.applications import Starlette
 from starlette.requests import Request
 
 from mcp_core import addresses, discovery, errors, protocol
-from mcp_core.starlette import DISCOVERY_CACHE_CONTROL, request_hops
+from mcp_core.endpoint import RETRY_AFTER_MAX_SECONDS
+from mcp_core.starlette import (
+    DISCOVERY_CACHE_CONTROL,
+    discovery_routes,
+    mcp_routes,
+    request_hops,
+)
 
-from demo_app import BASE_URL, OAUTH, Session, build
+from demo_app import BASE_URL, OAUTH, Session, build, build_endpoint
 
 LEGACY = "2025-11-25"
 WRITER = {"Authorization": "Bearer writer-token", protocol.VERSION_HEADER: LEGACY}
@@ -27,6 +37,33 @@ def send(app, method: str, path: str, **kwargs) -> httpx2.Response:
             return await client.request(method, path, **kwargs)
 
     return asyncio.run(go())
+
+
+def bare_starlette() -> Starlette:
+    """Our routes alone: Starlette's own redirect_slashes would 307 a near miss."""
+    return Starlette(
+        routes=[*discovery_routes(OAUTH), *mcp_routes(discovery.MCP_PATH, build_endpoint())]
+    )
+
+
+def fastapi_with_catch_all() -> FastAPI:
+    """A FastAPI app with an SPA catch-all, our routes put ahead of it as README says."""
+    app = FastAPI()
+
+    @app.get("/{path:path}", response_class=HTMLResponse)
+    async def spa(path: str) -> str:
+        return "<!doctype html><title>demo</title>"
+
+    app.router.routes[:0] = [
+        *discovery_routes(OAUTH),
+        *mcp_routes(discovery.MCP_PATH, build_endpoint()),
+    ]
+    return app
+
+
+APPS = pytest.mark.parametrize(
+    "app", [bare_starlette, build, fastapi_with_catch_all], ids=["starlette", "spa", "fastapi"]
+)
 
 
 def rpc(method: str, params: dict | None = None, rid: int | None = 1) -> dict:
@@ -75,6 +112,28 @@ def test_a_notification_is_202_with_no_body():
         build(), "POST", "/mcp", json=rpc("notifications/initialized", rid=None), headers=WRITER
     )
     assert (response.status_code, response.content) == (202, b"")
+
+
+@APPS
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("path", ["/.well-known", f"{discovery.MCP_PATH}/"])
+def test_the_bare_well_known_and_the_mcp_path_with_a_slash_are_json_404s(app, method, path):
+    response = send(app(), method, path)
+    assert (response.status_code, response.json()) == (404, {"detail": "Not found."})
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+@APPS
+def test_the_endpoint_and_the_documents_answer_ahead_of_any_catch_all(app):
+    assert send(app(), "POST", discovery.MCP_PATH).status_code == 401
+    document = send(app(), "GET", "/.well-known/oauth-authorization-server")
+    assert document.json() == discovery.authorization_server(OAUTH)
+
+
+@pytest.mark.parametrize("path", ["mcp", "/mcp/", "/"])
+def test_the_mcp_path_starts_with_a_slash_and_does_not_end_with_one(path):
+    with pytest.raises(ValueError, match="MCP path"):
+        mcp_routes(path, build_endpoint())
 
 
 def test_a_foreign_origin_is_refused_against_the_host_header():
@@ -147,7 +206,16 @@ def test_a_document_is_read_only():
     assert (response.status_code, response.headers["Allow"]) == (405, "GET, HEAD")
 
 
-@pytest.mark.parametrize(("wait", "retry"), [(0.1, "1"), (30.2, "31")])
+@pytest.mark.parametrize(
+    ("wait", "retry"),
+    [
+        (0.1, "1"),
+        (30.2, "31"),
+        (-5, "1"),
+        (math.nan, str(RETRY_AFTER_MAX_SECONDS)),
+        (math.inf, str(RETRY_AFTER_MAX_SECONDS)),
+    ],
+)
 def test_the_documents_spend_the_per_address_budget(wait, retry):
     seen: list[str] = []
     trusted = addresses.trusted_networks("", key="DEMO_TRUSTED_PROXIES")

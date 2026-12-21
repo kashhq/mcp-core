@@ -18,7 +18,9 @@ The order, each step's refusal before the next step runs:
      (-32602), the principal's scope for it, then its handler.
 
 A tool's refusal is a result with isError (the model can correct itself): a scope the principal
-lacks, a ToolError, or one of the app's `domain_errors`. Anything else a handler, the
+lacks, a ToolError, or one of the app's `domain_errors`. The refusal still leaves the request
+context by its exception (so the app rolls back what the handler wrote before refusing), and
+its result is rendered outside the context. Anything else a handler, the
 authenticator, the rate hook or the context raises is ours to fix: -32603 "internal error", its
 class logged at ERROR, its text (foreign input, a DSN) in neither the reply nor the log.
 """
@@ -48,6 +50,8 @@ UNAUTHORIZED_MESSAGE = "a bearer token is required (Authorization: Bearer <token
 LOGGED_NAME_LENGTH = 64
 # "Bearer <secret>".
 _BEARER_PARTS = 2
+# The longest Retry-After sent: a rate hook's wait past it (or NaN, or infinity) is clamped.
+RETRY_AFTER_MAX_SECONDS = 3600
 
 type Outcome = Literal["ok", "tool_error", "protocol_error", "internal_error", "refused"]
 
@@ -162,10 +166,12 @@ class Endpoint[C, P]:
 
     - `context(incoming)`: an async context manager opened once per request that presents a
       bearer token (a database session); its value reaches `authenticate`, `rate_limit` and
-      every handler. It exits cleanly after any reply that answers (an isError result or a 401
-      included), and with the exception when the exchange fails (a JSON-RPC error or a crash),
-      so a session that commits on a clean exit rolls back a failed call. A handler that writes
-      and then refuses rolls back itself. It must not suppress exceptions.
+      every handler. It exits cleanly only when nothing failed: a tool that succeeded, any other
+      method's answer, and the door's own replies (401, 429, 405), which run no handler. Any
+      refusal or crash past the door exits with the exception: a tool's refusal (a missing
+      scope, a ToolError, a domain error; the reply is still its isError result), a JSON-RPC
+      error, or a crash. So a session that commits on a clean exit rolls back a handler's write
+      that preceded its refusal. It must not suppress exceptions.
     - `authenticate(context, secret)`: the principal a bearer secret names, or None.
     - `has_scope(principal, scope)`: whether the principal may run a tool needing `scope`.
     - `max_body_bytes`: protocol.max_body_bytes of the app's largest upload.
@@ -201,6 +207,14 @@ class Endpoint[C, P]:
         return self._tools_by_name.get(name)
 
 
+@dataclass(frozen=True)
+class _ToolRefusal:
+    """The exception a handler refused with, and the isError reply that answers it."""
+
+    error: Exception
+    reply: Reply
+
+
 @dataclass
 class _Trace[P]:
     """The request's log record as it fills in, step by step."""
@@ -216,6 +230,8 @@ class _Trace[P]:
     request_id: jsonrpc.RequestId | None = None
     # Past the admission steps (1-3), a refusal is the exchange's, not the door's.
     admitted: bool = False
+    # A tool's refusal, raised through the request context and answered after it exits.
+    tool_refusal: _ToolRefusal | None = None
 
     def refuse(self, code: int, error_class: str) -> None:
         self.outcome, self.code, self.error_class = "refused", code, error_class
@@ -267,21 +283,34 @@ async def _handle[C, P](endpoint: Endpoint[C, P], incoming: Incoming, trace: _Tr
     if secret is None:
         trace.refuse(errors.UNAUTHORIZED, "MissingToken")
         return _unauthorized(endpoint, refused=False)
-    reply: Reply | None = None
+    try:
+        return await _in_context(endpoint, incoming, secret, trace)
+    except Exception as err:
+        # Only the very exception the handler refused with is answered here, once the context
+        # has seen it; anything else (the context's own exit failing included) is a crash.
+        refusal = trace.tool_refusal
+        if refusal is None or err is not refusal.error:
+            raise
+        return refusal.reply
+
+
+async def _in_context[C, P](
+    endpoint: Endpoint[C, P], incoming: Incoming, secret: str, trace: _Trace[P]
+) -> Reply:
+    """Steps 1 to 7 inside the request context; a tool's refusal leaves it by its exception."""
     async with endpoint.context(incoming) as context:
         principal = await endpoint.authenticate(context, secret) if secret else None
         if principal is None:
             trace.refuse(errors.UNAUTHORIZED, "InvalidToken")
-            reply = _unauthorized(endpoint, refused=True)
-        else:
-            trace.principal = principal
-            reply = await _admit(endpoint, context, principal, incoming.method, trace)
-            if reply is None:
-                trace.admitted = True
-                reply = await _exchange(endpoint, context, principal, incoming, trace)
-    if reply is None:
-        raise RuntimeError("the request context suppressed an exception")
-    return reply
+            return _unauthorized(endpoint, refused=True)
+        trace.principal = principal
+        refusal = await _admit(endpoint, context, principal, incoming.method, trace)
+        if refusal is not None:
+            return refusal
+        trace.admitted = True
+        return await _exchange(endpoint, context, principal, incoming, trace)
+    # Reached only when the context suppressed an exception, which it must not.
+    raise RuntimeError("the request context suppressed an exception")
 
 
 def _bearer(header: str | None) -> str | None:
@@ -301,11 +330,20 @@ async def _admit[C, P](
     if wait is not None:
         trace.refuse(errors.RATE_LIMITED, "RateLimited")
         err = ProtocolError(errors.RATE_LIMITED, "too many calls; slow down")
-        return _refusal(err, {"Retry-After": str(max(1, math.ceil(wait)))})
+        return _refusal(err, {"Retry-After": retry_after(wait)})
     if method != "POST":
         trace.refuse(errors.METHOD_NOT_ALLOWED, "MethodNotAllowed")
         return _refusal(ProtocolError(errors.METHOD_NOT_ALLOWED, "POST only"), {"Allow": "POST"})
     return None
+
+
+def retry_after(wait: float) -> str:
+    """A rate hook's wait as a Retry-After: whole seconds from 1 to RETRY_AFTER_MAX_SECONDS. A
+    NaN (a hook's bug: no wait is known) is the most; infinity is clamped to it."""
+    if math.isnan(wait):
+        log.warning("rate hook returned NaN; sending the longest Retry-After")
+        wait = RETRY_AFTER_MAX_SECONDS
+    return str(math.ceil(min(max(wait, 1), RETRY_AFTER_MAX_SECONDS)))
 
 
 async def _exchange[C, P](
@@ -328,6 +366,10 @@ async def _exchange[C, P](
     trace.protocol_version = call.version
     trace.client = (call.client_name or "")[:LOGGED_NAME_LENGTH] or None
     result = await _serve(endpoint, context, principal, call, trace)
+    return _answer(endpoint, call, result)
+
+
+def _answer(endpoint: Endpoint[Any, Any], call: protocol.Call, result: types.Result) -> Reply:
     return Reply(errors.HTTP_OK, protocol.answer(call, result, endpoint.server))
 
 
@@ -391,7 +433,10 @@ async def _call_tool[C, P](
         out = await tool.handler(context, principal, args)
     except (ToolError, *endpoint.domain_errors) as err:
         trace.outcome, trace.error_class = "tool_error", type(err).__name__
-        return _refused(err)
+        # Raised on through the context, so it rolls back what the handler wrote; _handle
+        # answers with this reply once the context has exited.
+        trace.tool_refusal = _ToolRefusal(err, _answer(endpoint, call, _refused(err)))
+        raise
     if not isinstance(out, tool.output):
         raise TypeError(f"{tool.name} returned {type(out).__name__}, not {tool.output.__name__}")
     # by_alias: the outputSchema (model_json_schema) names the fields by their aliases.

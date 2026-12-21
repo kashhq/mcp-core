@@ -5,6 +5,7 @@ that never carries the arguments."""
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -15,7 +16,16 @@ from mcp_types import jsonrpc
 from pydantic import BaseModel, Field
 
 from mcp_core import discovery, errors, protocol
-from mcp_core.endpoint import CallLog, Endpoint, Reply, Tool, handle, log_call
+from mcp_core.endpoint import (
+    RETRY_AFTER_MAX_SECONDS,
+    CallLog,
+    Endpoint,
+    MissingScopeError,
+    Reply,
+    Tool,
+    handle,
+    log_call,
+)
 from mcp_core.errors import ProtocolError, ToolError
 
 MODERN, LEGACY = protocol.MODERN_VERSION, "2025-11-25"
@@ -75,11 +85,14 @@ class Principal:
 
 @dataclass
 class Context:
-    """The request's context: what reached it, and how it exited."""
+    """The request's context: what reached it, how it exited, and what a handler wrote (kept
+    in `committed` only on a clean exit, as a session that commits on one would)."""
 
     authenticated: list[str] = field(default_factory=list)
     handled: list[str] = field(default_factory=list)
     exits: list[type[BaseException] | None] = field(default_factory=list)
+    written: list[str] = field(default_factory=list)
+    committed: list[str] = field(default_factory=list)
 
 
 class EchoIn(BaseModel):
@@ -102,6 +115,7 @@ async def echo(ctx: Context, who: Principal, args: EchoIn) -> EchoOut:
 
 async def write(ctx: Context, who: Principal, args: EchoIn) -> EchoOut:
     ctx.handled.append(who.name)
+    ctx.written.append(args.text)  # before any refusal: the context must not commit it
     if args.text == "conflict":
         raise ToolError("that week is already planned", code="week_planned")
     if args.text == "domain":
@@ -154,6 +168,7 @@ class App:
                 raise
         else:
             ctx.exits.append(None)
+            ctx.committed.extend(ctx.written)
 
     async def authenticate(self, ctx: Context, secret: str) -> Principal | None:
         ctx.authenticated.append(secret)
@@ -325,7 +340,18 @@ def test_another_method_is_401_without_a_token_and_405_with_one(method):
     assert (app.record.outcome, app.record.error_class) == ("refused", "MethodNotAllowed")
 
 
-@pytest.mark.parametrize(("wait", "retry"), [(0, "1"), (0.2, "1"), (2.5, "3")])
+@pytest.mark.parametrize(
+    ("wait", "retry"),
+    [
+        (0, "1"),
+        (0.2, "1"),
+        (2.5, "3"),
+        (-3, "1"),
+        (86_400, str(RETRY_AFTER_MAX_SECONDS)),
+        (math.inf, str(RETRY_AFTER_MAX_SECONDS)),
+        (math.nan, str(RETRY_AFTER_MAX_SECONDS)),
+    ],
+)
 def test_over_the_rate_is_429_before_the_method_is_checked(wait, retry):
     app = App(wait=wait)
     reply = app.send(Incoming(method="GET", raw_headers={"Authorization": "Bearer reader"}))
@@ -431,6 +457,13 @@ def test_a_tool_call_sent_as_a_notification_is_202_and_never_runs(era):
     assert (reply.status, reply.body) == (202, None)
     assert app.contexts[0].handled == []
     assert (app.record.outcome, app.record.method) == ("ok", "tools/call")
+
+
+@pytest.mark.parametrize("params", [[1], "x", 5])
+def test_a_notification_whose_params_are_not_an_object_is_still_202(params):
+    body = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": params}
+    reply = App().send(legacy(json.dumps(body).encode()))
+    assert (reply.status, reply.body) == (202, None)
 
 
 def test_a_notification_at_a_version_we_do_not_serve_is_400():
@@ -559,7 +592,7 @@ def test_a_tool_outside_the_principals_scope_is_an_is_error_result_naming_it():
     assert "app:write" in result["content"][0]["text"]
     assert app.contexts[0].handled == []
     assert (app.record.outcome, app.record.error_class) == ("tool_error", "MissingScopeError")
-    assert app.contexts[0].exits == [None]  # an answer: the context exits cleanly
+    assert app.contexts[0].exits == [MissingScopeError]  # a refusal: never a clean exit
 
 
 @pytest.mark.parametrize(
@@ -569,12 +602,35 @@ def test_a_tool_outside_the_principals_scope_is_an_is_error_result_naming_it():
         ("domain", "no such record", None, "DomainError"),
     ],
 )
-def test_a_domain_refusal_is_an_is_error_result(text, message, structured, error_class):
+def test_a_refusal_after_a_write_rolls_it_back_and_answers_is_error(
+    text, message, structured, error_class
+):
     app = App()
     result = result_of(app.send(call("write", {"text": text})))
     assert (result["isError"], result["content"][0]["text"]) == (True, message)
     assert result.get("structuredContent") == structured
     assert (app.record.outcome, app.record.error_class) == ("tool_error", error_class)
+    (ctx,) = app.contexts
+    # The handler wrote, then refused: the context saw the refusal, so nothing committed.
+    assert ([e.__name__ for e in ctx.exits], ctx.written, ctx.committed) == (
+        [error_class],
+        [text],
+        [],
+    )
+
+
+def test_a_successful_write_exits_the_context_cleanly_and_commits():
+    app = App()
+    result_of(app.send(call("write", {"text": "milk"})))
+    (ctx,) = app.contexts
+    assert (ctx.exits, ctx.committed) == ([None], ["milk"])
+
+
+def test_a_context_that_swallows_a_refusal_is_an_internal_error():
+    app = App(context_swallows=True)
+    reply = app.send(call("write", {"text": "conflict"}))
+    assert error_of(reply)[:2] == (200, jsonrpc.INTERNAL_ERROR)
+    assert (app.record.outcome, app.record.error_class) == ("internal_error", "RuntimeError")
 
 
 def test_a_crash_is_an_internal_error_with_no_detail():

@@ -16,7 +16,7 @@ DEVKIT := $(if $(devkit_skipped),0,1)
 # on the gate's toolchain, not PATH's (devkit decisions 2026-10-19).
 SHELL := devkit/bin/toolchain_shell.sh
 
-.PHONY: help install ci-deps ci-quick ci-guards ci-lint ci-unit ci-db ci-e2e ci-image ci-smoke \
+.PHONY: help install ci-deps ci-quick ci-guards ci-lint ci-typecheck ci-unit ci-db ci-e2e ci-image ci-smoke \
         devkit-sync devkit-check toolchain-check docs-check hooks-check release-check \
         workflows-check secrets-check secrets-staged layer-check guard-check
 
@@ -29,6 +29,7 @@ SHELL := devkit/bin/toolchain_shell.sh
 #   ci-guards    devkit, toolchain, docs, release, workflows, layer and guard checks  (pre-commit)
 #   secrets-check  no credential in the tracked tree; secrets-staged, the staged paths  (pre-commit)
 #   ci-lint      ruff lint + format --check, cognitive ≤ 15 (pre-commit)
+#   ci-typecheck pyright over src/mcp_core                (pre-push)
 #   ci-unit      pytest tests/unit, hermetic              (gate; pre-push)
 #   ci-db, ci-e2e, ci-image, ci-smoke  stubs: a library has no database, browser or image tier.
 #   Each exits 2 and says so; the gate plan skips them with a note. Replace, never alias.
@@ -36,9 +37,10 @@ SHELL := devkit/bin/toolchain_shell.sh
 
 help:
 	@echo "make install         — uv sync, then point git at .githooks/ (once per checkout)"
-	@echo "make ci-quick        — ci-guards, secrets-check, ci-lint (the pre-commit hook runs them: scripts/ci/hooks.conf)"
+	@echo "make ci-quick        — ci-guards, secrets-check, ci-lint, ci-typecheck (the hooks split them: scripts/ci/hooks.conf)"
 	@echo "make ci-guards       — devkit, toolchain, docs, release, workflows, layer and structure guards"
 	@echo "make ci-lint         — ruff lint + ruff format --check + no function over cognitive 15"
+	@echo "make ci-typecheck    — pyright over src/mcp_core (pre-push)"
 	@echo "make ci-unit         — hermetic pytest (tests/unit)"
 	@echo "make devkit-sync     — pin the latest kashhq/devkit main in .devkit-rev"
 
@@ -50,13 +52,12 @@ ci-deps:
 	uv sync --locked
 
 # ci-quick is the gate's quick check: the union of its parts, so the hooks can split it
-# (scripts/ci/hooks.conf: pre-commit the parts that take seconds, pre-push unit; devkit README
-# "Git hooks"). A new quick check goes into a part, and a new part into both ci-quick and one
-# hook, or the hooks stop covering what the gate checks.
-# No type checker yet: a ci-typecheck added here goes into ci-quick and pre-push.
+# (scripts/ci/hooks.conf: pre-commit the parts that take seconds, pre-push typecheck and unit;
+# devkit README "Git hooks"). A new quick check goes into a part, and a new part into both
+# ci-quick and one hook, or the hooks stop covering what the gate checks.
 # Guards first: an in-repo edit to devkit/, a disagreeing Python pin, a misshapen agent doc,
 # an upward import or a broken structure rule must fail before anything slower runs.
-ci-quick: ci-guards secrets-check ci-lint
+ci-quick: ci-guards secrets-check ci-lint ci-typecheck
 
 # Stdlib only and sub-second each, so they run before uv sync.
 ci-guards: devkit-check toolchain-check docs-check release-check workflows-check layer-check guard-check
@@ -68,6 +69,10 @@ ci-lint: ci-deps
 	uv run ruff format --check src tests
 	uv run python devkit/bin/py_cognitive_lint.py --root src --src mcp_core --whole-tree
 	uv run python devkit/bin/changed_lint.py ruff --root src --src mcp_core
+
+# pyright's mode and scope are [tool.pyright] in pyproject.toml (decisions 2026-12-21, type gate).
+ci-typecheck: ci-deps
+	uv run pyright
 
 # Test tiers run under devkit/bin/tier_guard.sh: it queues the tier in the machine's test pool
 # and, in the gate's CLOCK group, runs it with the wall clock shifted (devkit README "Clock shift").

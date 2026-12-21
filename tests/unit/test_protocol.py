@@ -70,13 +70,19 @@ def test_a_clients_response_decodes_as_one(body, shape):
     assert isinstance(protocol.decode(json.dumps(body).encode()), shape)
 
 
-@pytest.mark.parametrize(("params", "rid"), [([1], 3), ("x", "r"), (5, None)])
+@pytest.mark.parametrize(("params", "rid"), [([1], 3), ("x", "r"), (5, 0)])
 def test_params_that_are_not_an_object_are_invalid_params_with_the_id(params, rid):
-    body = {"jsonrpc": "2.0", "method": "tools/list", "params": params}
-    if rid is not None:
-        body["id"] = rid
+    body = {"jsonrpc": "2.0", "id": rid, "method": "tools/list", "params": params}
     err = refused(protocol.decode, json.dumps(body).encode())
     assert (err.code, err.request_id) == (jsonrpc.INVALID_PARAMS, rid)
+
+
+@pytest.mark.parametrize("params", [[1], "x", 5, None])
+def test_a_notification_whose_params_are_not_an_object_decodes_without_them(params):
+    body = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": params}
+    decoded = protocol.decode(json.dumps(body).encode())
+    assert isinstance(decoded, jsonrpc.JSONRPCNotification)
+    assert (decoded.method, decoded.params) == ("notifications/initialized", None)
 
 
 @pytest.mark.parametrize("raw", [b"\xff\xfe{}", b"[" * 100_000, b""])
@@ -274,6 +280,11 @@ def test_each_code_has_its_http_status(code, status):
 )
 def test_an_origin_must_be_the_requests_own_host(origin, allowed):
     assert protocol.origin_allowed(origin, "app.example.com") is allowed
+
+
+@pytest.mark.parametrize("origin", ["null", "", "file://", "https://app.example.com"])
+def test_no_origin_matches_a_request_without_a_host(origin):
+    assert protocol.origin_allowed(origin, "") is False
 
 
 @pytest.mark.parametrize("max_upload_bytes", [0, 1, 20 * 1024 * 1024])

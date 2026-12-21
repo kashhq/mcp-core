@@ -16,7 +16,7 @@ from starlette.routing import Route
 from mcp_core import discovery, protocol
 from mcp_core.endpoint import Endpoint, Incoming, Tool
 from mcp_core.errors import ToolError
-from mcp_core.starlette import RateHook, discovery_routes, mcp_route
+from mcp_core.starlette import RateHook, discovery_routes, mcp_routes
 
 HOST = "mcp.example.com"
 BASE_URL = f"https://{HOST}"
@@ -88,14 +88,14 @@ async def spa(request: Request) -> HTMLResponse:
     return HTMLResponse("<!doctype html><title>demo</title>")
 
 
-def build(
+def build_endpoint(
     *,
     max_body_bytes: int = protocol.max_body_bytes(64 * 1024),
     oauth: discovery.OAuth | None = OAUTH,
-    rate_limit: RateHook | None = None,
     sessions: list[Session] | None = None,
-) -> Starlette:
-    """The app; each request's Session is appended to `sessions`, committed on a clean exit."""
+) -> Endpoint[Session, Principal]:
+    """The endpoint; each request's Session is appended to `sessions`, committed on a clean
+    exit (only when nothing failed: a tool's refusal leaves it uncommitted)."""
     opened = sessions if sessions is not None else []
 
     @asynccontextmanager
@@ -105,7 +105,7 @@ def build(
         yield session
         session.committed = True
 
-    endpoint = Endpoint(
+    return Endpoint(
         server=SERVER,
         tools=TOOLS,
         context=context,
@@ -114,10 +114,21 @@ def build(
         max_body_bytes=max_body_bytes,
         oauth=oauth,
     )
+
+
+def build(
+    *,
+    max_body_bytes: int = protocol.max_body_bytes(64 * 1024),
+    oauth: discovery.OAuth | None = OAUTH,
+    rate_limit: RateHook | None = None,
+    sessions: list[Session] | None = None,
+) -> Starlette:
+    """The app on Starlette, the SPA catch-all last."""
+    endpoint = build_endpoint(max_body_bytes=max_body_bytes, oauth=oauth, sessions=sessions)
     return Starlette(
         routes=[
             *discovery_routes(oauth, rate_limit=rate_limit),
-            mcp_route(discovery.MCP_PATH, endpoint),
+            *mcp_routes(discovery.MCP_PATH, endpoint),
             Route("/{path:path}", spa),
         ]
     )

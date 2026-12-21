@@ -33,8 +33,11 @@ whose view adapts `endpoint.handle` as `mcp_core/starlette.py` does).
   and returns an `output`. A domain refusal raises `errors.ToolError(message, code=...)` (or one
   of the app's `domain_errors`) and reaches the model as an isError result with that message.
 - **A request context:** `context(incoming)`, an async context manager per request (a database
-  session). It exits cleanly after any answer and with the exception when the call failed, so a
-  session that commits on a clean exit rolls back a failed one. Keep a rate counter out of it.
+  session). It exits cleanly only when nothing failed: a tool that succeeded, any other method's
+  answer, and the door's 401, 429 and 405. Any refusal or crash past the door exits with the
+  exception, a tool's refusal included (its reply is still the isError result), so a session that
+  commits on a clean exit rolls back a handler's write that preceded its `ToolError`. The context
+  must not suppress exceptions. Keep a rate counter out of it.
 - **An authenticator and a scope check:** `authenticate(context, secret)` returns the app's
   principal or None; `has_scope(principal, scope)`. A principal that has lost access may be
   refused with `ProtocolError(errors.FORBIDDEN, ...)`. Optional: `rate_limit(context, principal)`
@@ -52,17 +55,20 @@ whose view adapts `endpoint.handle` as `mcp_core/starlette.py` does).
 endpoint = Endpoint(server=identity, tools=TOOLS, context=session_scope,
                     authenticate=find_token, has_scope=granted, max_body_bytes=cap, oauth=oauth)
 app = Starlette(routes=[*discovery_routes(oauth, rate_limit=per_address),
-                        mcp_route("/mcp", endpoint), *app_routes])
+                        *mcp_routes("/mcp", endpoint), *app_routes])
 ```
 - One stateless POST endpoint in both protocol eras (2026-07-28 and 2025-06-18/11-25), answered
   in a fixed order: 401, 429, 405, Origin 403, body 413, then the wire's errors with stable
   codes (`errors.py`). Crashes are -32603 with no detail; arguments are never logged.
-- The discovery documents at both protected-resource paths and a JSON 404 for every other
-  `/.well-known/` name, so an SPA catch-all after them never answers one.
+- The discovery documents at both protected-resource paths, and a JSON 404 at `/.well-known`,
+  at every other name under it, and at `/mcp/` (the MCP path plus a slash), so an SPA catch-all
+  after them never answers one. Exactly those: any other near miss (`/mcpx`) is the app's
+  catch-all's to answer.
+- A rate hook's wait as a Retry-After of 1 to 3600 seconds, whatever it returned (NaN included).
 - The authorize request's checks and its signed field (`consent.py`), the token request's
   (`token_request.py`), CIMD clients (`clients.py`) and the hardened fetch (`outbound.py`).
 
-FastAPI: `app.router.routes[:0] = [*discovery_routes(...), mcp_route(...)]`, ahead of any
+FastAPI: `app.router.routes[:0] = [*discovery_routes(...), *mcp_routes(...)]`, ahead of any
 catch-all. Never give the MCP route Starlette's `max_body_size` below the endpoint's cap: it
 would answer 413 in plain text. A Django view calls `endpoint.handle` through asgiref's
 `async_to_sync`.
@@ -71,7 +77,7 @@ would answer 413 in plain text. A Django view calls `endpoint.handle` through as
 Every check is one Makefile `ci-*` target; the hooks and the plan call them and nothing else.
 The full table is in [AGENTS.md](AGENTS.md#commands). The everyday ones:
 
-- `make ci-quick`: guards, lint, format (the pre-commit hook).
+- `make ci-quick`: guards, lint, format (the pre-commit hook), and pyright (pre-push).
 - `make ci-unit`: hermetic tests.
 - `make devkit-sync`: take the latest devkit.
 

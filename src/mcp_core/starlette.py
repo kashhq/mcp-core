@@ -1,16 +1,21 @@
 """The Starlette (and so FastAPI) adapter, the optional extra `mcp-core[starlette]`: the only
 module of mcp_core that imports a web framework (tests/unit/test_imports.py).
 
-- `mcp_route(path, endpoint)`: the MCP endpoint (endpoint.py) as a Route that takes every
+- `mcp_routes(path, endpoint)`: the MCP endpoint (endpoint.py) as a Route that takes every
   method, so a GET without a token is a 401 and with one a 405 (a router-level
-  `methods=["POST"]` would answer 405 before authentication).
+  `methods=["POST"]` would answer 405 before authentication); and `<path>/`, a JSON 404 for
+  every method, never a 307 to the endpoint or an app's catch-all.
 
 GOTCHA: a Route given a plain function takes GET (and HEAD) alone, even with `methods=None`;
 only an ASGI app (`_EveryMethod`) leaves the method to the endpoint.
 - `discovery_routes(oauth)`: the OAuth discovery documents (PD-0011) under `/.well-known`, at
   both protected-resource paths (the bare one too: two apps shipped without it), and a JSON 404
-  for every other name there (openid-configuration included), so an app's catch-all (an SPA's
-  index.html) never answers one with a page a discovering client reads as broken metadata.
+  for `/.well-known` itself and every other name under it (openid-configuration included), so
+  an app's catch-all (an SPA's index.html) never answers one with a page a discovering client
+  reads as broken metadata.
+
+Exactly those paths are covered. Any other near miss (`/mcpx`, `/.well-knownx`) is the app's:
+its catch-all, or Starlette's own 404, answers it.
 
 GOTCHA: Starlette's own `max_body_size` (on the app, a Mount or this Route) answers 413 in plain
 text before the endpoint reads a byte. Leave it unset on the MCP route, or at least the
@@ -18,7 +23,6 @@ endpoint's `max_body_bytes`: the endpoint enforces its cap as a JSON-RPC error.
 """
 
 import logging
-import math
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from typing import Any
@@ -29,7 +33,7 @@ from starlette.routing import BaseRoute, Mount, Route, Router
 from starlette.types import Receive, Scope, Send
 
 from mcp_core import addresses, discovery
-from mcp_core.endpoint import Endpoint, Reply, handle
+from mcp_core.endpoint import Endpoint, Reply, handle, retry_after
 
 log = logging.getLogger("mcp_core")
 
@@ -89,22 +93,6 @@ def _render(reply: Reply) -> Response:
     return JSONResponse(reply.body, status_code=reply.status, headers=dict(reply.headers))
 
 
-def mcp_route(path: str, endpoint: Endpoint[Any, Any]) -> Route:
-    """The MCP endpoint at `path`. FastAPI: `app.router.routes.append(mcp_route(...))`."""
-
-    async def serve(request: Request) -> Response:
-        return _render(await handle(endpoint, _Incoming(request)))
-
-    return Route(path, _EveryMethod(serve), include_in_schema=False)
-
-
-def request_hops(request: Request) -> list[str]:
-    """addresses.hops for a Starlette request: X-Forwarded-For, then the connected peer (None on
-    a unix socket). A rate hook keys on addresses.client_address(request_hops(request), ...)."""
-    peer = request.client.host if request.client is not None else None
-    return addresses.hops(request.headers.get("x-forwarded-for"), peer)
-
-
 def _json_404() -> JSONResponse:
     # no-store: a near miss is an answer no cache should keep.
     return JSONResponse(
@@ -112,8 +100,34 @@ def _json_404() -> JSONResponse:
     )
 
 
-async def _not_found(scope: Scope, receive: Receive, send: Send) -> None:
-    await _json_404()(scope, receive, send)
+async def _serve_404(request: Request) -> Response:
+    return _json_404()
+
+
+# A JSON 404 for every method: Router's default, and a Route at a covered near miss.
+_NOT_FOUND = _EveryMethod(_serve_404)
+
+
+def mcp_routes(path: str, endpoint: Endpoint[Any, Any]) -> list[BaseRoute]:
+    """The MCP endpoint at `path` (no trailing slash), and a JSON 404 at `path/`. Ahead of any
+    catch-all; FastAPI: `app.router.routes[:0] = [..., *mcp_routes(...)]`."""
+    if not path.startswith("/") or path.endswith("/"):
+        raise ValueError(f"the MCP path must start with / and not end with one: {path!r}")
+
+    async def serve(request: Request) -> Response:
+        return _render(await handle(endpoint, _Incoming(request)))
+
+    return [
+        Route(path, _EveryMethod(serve), include_in_schema=False),
+        Route(path + "/", _NOT_FOUND, include_in_schema=False),
+    ]
+
+
+def request_hops(request: Request) -> list[str]:
+    """addresses.hops for a Starlette request: X-Forwarded-For, then the connected peer (None on
+    a unix socket). A rate hook keys on addresses.client_address(request_hops(request), ...)."""
+    peer = request.client.host if request.client is not None else None
+    return addresses.hops(request.headers.get("x-forwarded-for"), peer)
 
 
 def _document_route(
@@ -130,11 +144,10 @@ def _document_route(
         if wait is not None:
             # No address: the public edge keeps no access log either (PD-0023).
             log.info("oauth discovery throttled", extra={"path": request.url.path, "wait": wait})
-            retry = str(max(1, math.ceil(wait)))
             return JSONResponse(
                 {"detail": "Request was throttled."},
                 status_code=429,
-                headers={"Retry-After": retry},
+                headers={"Retry-After": retry_after(wait)},
             )
         if request.method not in _READ_METHODS:
             return JSONResponse(
@@ -153,7 +166,7 @@ def discovery_routes(
     oauth: discovery.OAuth | None, *, rate_limit: RateHook | None = None
 ) -> list[BaseRoute]:
     """The discovery documents while OAuth is on (`oauth`), JSON 404s while it is off (PD-0012),
-    and a JSON 404 for any other `/.well-known/` name, the bare prefix included. `rate_limit`
+    and a JSON 404 for `/.well-known`, `/.well-known/` and any other name under it. `rate_limit`
     is the per-address budget (PD-0011): None to serve, or the seconds until the address may.
 
     One Mount owns `/.well-known/`, so an app's own well-known routes (an app-site association)
@@ -169,5 +182,6 @@ def discovery_routes(
         for path, build in documents
     ]
     # No slash redirects: a near miss (…/oauth-protected-resource/) is a 404, never a 307.
-    router = Router(routes, redirect_slashes=False, default=_not_found)
-    return [Mount(inner, app=router)]
+    router = Router(routes, redirect_slashes=False, default=_NOT_FOUND)
+    # The Mount matches `/.well-known/...` only; the bare prefix needs its own Route.
+    return [Route(inner, _NOT_FOUND, include_in_schema=False), Mount(inner, app=router)]

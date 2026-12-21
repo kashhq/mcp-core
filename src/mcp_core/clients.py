@@ -15,7 +15,7 @@ import re
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 # The longest client_id or redirect_uri accepted (the vendors' are under 60 characters). A store
@@ -120,9 +120,10 @@ def client_id_url(raw: str | None) -> str | None:
     """`raw` when it can be a Client ID Metadata Document's URL: https, a path that is not just
     `/`, nothing raw that would be a query, fragment, credentials or a `\\`, parser-normal, on
     a host that is neither an address literal nor a local name. None otherwise."""
-    url = _split(raw) if raw is not None else None
-    usable = url is not None and not any(c in raw for c in _CLIENT_ID_FORBIDDEN)
-    return raw if usable and _client_id_shape(raw, url) else None
+    if raw is None or any(c in raw for c in _CLIENT_ID_FORBIDDEN):
+        return None
+    url = _split(raw)
+    return raw if url is not None and _client_id_shape(raw, url) else None
 
 
 def _client_id_shape(raw: str, url: SplitResult) -> bool:
@@ -141,8 +142,9 @@ def _listable(raw: str) -> SplitResult | None:
     host; parser-normal, so the exact match compares what a browser goes to; no credentials and
     no fragment."""
     url = _split(raw)
-    listable = url is not None and _parser_normal(raw, url) and _bare(url)
-    return url if listable and (url.scheme == "https" or _on_loopback(url)) else None
+    if url is None or not (_parser_normal(raw, url) and _bare(url)):
+        return None
+    return url if url.scheme == "https" or _on_loopback(url) else None
 
 
 def _bare(url: SplitResult) -> bool:
@@ -208,7 +210,7 @@ def _lists(value: Any, required: str) -> bool:
     return value is None or (isinstance(value, list) and required in value)
 
 
-def _uri_list(value: Any) -> bool:
+def _uri_list(value: Any) -> TypeGuard[list[str]]:
     return (
         isinstance(value, list)
         and 1 <= len(value) <= MAX_REDIRECT_URIS

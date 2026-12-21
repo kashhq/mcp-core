@@ -59,13 +59,15 @@ reviewed part; per-framework copies of them are how two apps shipped the same bu
 routes wrap an ASGI app: a Route given a plain function takes GET alone, even `methods=None`.
 **Consequence**: a Django adapter is a view over `handle` (asgiref `async_to_sync`), not a port.
 
-## 2026-12-21 — The request context exits cleanly on an answer, by its exception on a failure
-**Why**: consumers need a per-request database session reaching the authenticator and handlers.
-**Decision**: `Endpoint.context(incoming)` is entered once per request with a bearer token. Any
-reply that answers (ok, isError, 401, 429, 405) exits cleanly; a ProtocolError or a crash exits
-through the context, so commit-on-clean-exit rolls back a failed call. It must not suppress.
-**Consequence**: a handler that writes and then raises ToolError rolls back itself; a rate
-counter kept in the request's session would be rolled back with a failed call, so keep it out.
+## 2026-12-21 — The request context exits cleanly only on success; a tool's refusal rolls back
+**Why**: kitchen got rollback-on-refusal free from Django's per-request atomic block; a shared
+core cannot assume one. Caught inside the context, a ToolError let a session that commits on a
+clean exit commit the write its handler made before refusing (PR #6 review).
+**Decision**: a tool's refusal (missing scope, ToolError, domain error) is re-raised through
+`Endpoint.context`, then answered as its isError result outside it (`_Trace.tool_refusal`, matched
+by identity). JSON-RPC errors and crashes exit the same way; success, other methods' answers and
+the door's 401/429/405 exit cleanly. A context that suppresses is a -32603.
+**Consequence**: a rate counter kept in the request's session is rolled back by a failed call.
 
 ## 2026-12-21 — A missing scope is an isError result; a 403 step-up is a deliberate non-goal
 **Why**: under PD-0017 a read-only grant is the person's choice. A 403 `insufficient_scope`
@@ -88,3 +90,20 @@ injectable clock. No new dependency. `AuthorizeRequest.scopes` replaces an app's
 both eras; one test boots uvicorn on a pre-bound port-0 socket in a thread, ready when its
 startup returns (an Event), for a modern call and a chunked body over the cap (~0.3 s).
 **Consequence**: a chunked-body test sends at most a few socket buffers, or the 413 races a reset.
+
+## 2026-12-21 — The adapter covers exactly `/.well-known` and `<mcp path>/` as near misses
+**Why**: the bare prefix missed the Mount, and `/mcp/` missed the Route, so an SPA catch-all
+answered HTML, or Starlette a plain 307 or 405 (PR #6 review).
+**Decision**: `discovery_routes` adds a Route at the bare prefix; `mcp_routes` (was `mcp_route`)
+returns the endpoint plus a JSON 404 at `path/`, and refuses a path ending in `/`. Any other
+near miss (`/mcpx`) is the app's catch-all's. Tested on Starlette, and FastAPI with a catch-all.
+**Consequence**: consumers splat it: `*mcp_routes("/mcp", endpoint)`.
+
+## 2026-12-21 — Type gate: pyright, standard mode, over src/mcp_core
+**Why**: the review found Optional-narrowing errors in clients.py that only a short-circuit
+guarded; nothing checked types.
+**Decision**: `make ci-typecheck` (`uv run pyright`, `pyright[nodejs]` bundling node) in
+ci-quick and pre-push. Standard, not strict: strict adds ~27 Unknown-type findings on JSON-shaped
+values in the ported modules (consent, outbound, discovery, protocol, token_request), not
+touched in this round. Fix narrowing by restructuring or a TypeGuard; never `type: ignore`/cast.
+**Consequence**: going strict is its own change, over those modules.

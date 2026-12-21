@@ -22,17 +22,19 @@ settings; the one I/O it does is `outbound.fetch_public_json`, and the app's own
 | `src/mcp_core/discovery.py` | the OAuth switch from two settings, Django's allowed-host rules, the RFC 9728/8414 documents, the 401's challenge |
 | `src/mcp_core/addresses.py` | the client address from X-Forwarded-For and the peer, past the trusted proxies |
 | `src/mcp_core/endpoint.py` | the MCP POST exchange, framework-free and async: token, rate, method, Origin, body cap, wire, tools, one `CallLog`; the `Tool` table, `Endpoint`, `Incoming`, `Reply` |
-| `src/mcp_core/starlette.py` | extra `[starlette]`: `mcp_route` (every method reaches the endpoint) and `discovery_routes` (one `/.well-known` Mount, JSON 404s) |
+| `src/mcp_core/starlette.py` | extra `[starlette]`: `mcp_routes` (every method reaches the endpoint; `<path>/` a JSON 404) and `discovery_routes` (one `/.well-known` Mount plus the bare prefix, JSON 404s) |
 | `src/mcp_core/errors.py` | JSON-RPC codes and their HTTP statuses, `ProtocolError`, `ToolError`, RFC 6749 errors and `OAuthRefusal` |
 | `tests/unit/` | hermetic tests; `outbound` is tested through its `resolve` and `connection_pool` seams, never the network; `demo_app.py` is a consumer on the adapter, which `test_interop.py` drives with the SDK client in-process and over a loopback socket |
 | `scripts/ci/` | the gate plan (`gate_plan.sh`), the hook steps (`hooks.conf`), the layer stack and structure rules |
 | `devkit/` | pinned delivery tooling, materialized from `.devkit-rev`, never edited here |
 
 ## Data flow
-An app's MCP route (`starlette.mcp_route`, or its own view over `endpoint.handle`) authenticates
+An app's MCP route (`starlette.mcp_routes`, or its own view over `endpoint.handle`) authenticates
 in the app's request context, reads the body under `max_body_bytes`, then `protocol.decode` →
 `protocol.route` (a `Call`, or a `ProtocolError` whose `status` is the HTTP status) → the tool's
 input model, scope and handler → `protocol.answer` or `protocol.refusal`, and logs one `CallLog`.
+A tool's refusal leaves the request context by its exception (the app rolls back) and is
+answered as its isError result after the context exits.
 Its consent view checks the query with `consent.check_authorize_query` and carries the proof in
 `consent.sign`'s field. Its authorize view checks `clients.client_id_url`,
 fetches with `outbound.fetch_public_json`, reads with `clients.read_metadata` and matches with

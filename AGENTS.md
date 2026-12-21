@@ -42,15 +42,16 @@ Every check is one Makefile `ci-*` target; the hooks and the plan call them and 
 | Target | Runs |
 |---|---|
 | `make install` | once per checkout or worktree: devkit, `uv sync`, `core.hooksPath=.githooks` |
-| `make ci-quick` | devkit, toolchain, docs, release, workflows, layer and guard checks, secrets, ruff lint and format, cognitive ≤ 15 |
+| `make ci-quick` | devkit, toolchain, docs, release, workflows, layer and guard checks, secrets, ruff lint and format, cognitive ≤ 15, `ci-typecheck` |
+| `make ci-typecheck` | pyright, standard mode, over `src/mcp_core` (`[tool.pyright]`) |
 | `make ci-unit` | hermetic pytest (`tests/unit`) |
 
 `ci-db`, `ci-e2e`, `ci-image` and `ci-smoke` are `exit 2` stubs that say why; the gate plan
-skips them. No type checker yet: a `ci-typecheck` goes into `ci-quick` and pre-push.
+skips them.
 
 ## CI and the PR gate
 - No GitHub Actions and no pre-merge gate: a PR merges after one review round. The hooks run
-  `scripts/ci/hooks.conf` (pre-commit `ci-guards secrets-staged ci-lint`, pre-push `ci-unit`);
+  `scripts/ci/hooks.conf` (pre-commit `ci-guards secrets-staged ci-lint`, pre-push `ci-typecheck ci-unit`);
   never `--no-verify`.
 - `scripts/ci/gate_plan.sh` sets `GATE_PUBLIC=1`, so `devkit-check` fails on homelab topology.
 - Never edit `devkit/` here; change devkit upstream, then `make devkit-sync`.

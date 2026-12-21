@@ -65,6 +65,9 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # An HTTP auth scheme (RFC 9110 token68's leading token), echoed in the 401's challenge.
 _SCHEME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,32}")
 FALLBACK_SCHEME = "Basic"
+# What a realm may not hold: it is written into the challenge's quoted-string as is (RFC 9110
+# 5.6.4), so a `"` or `\` would end or escape it and a control character would break the header.
+_REALM_FORBIDDEN = re.compile(r'["\\\x00-\x1f\x7f]')
 
 
 @dataclass(frozen=True)
@@ -103,7 +106,9 @@ def parse(
 ) -> TokenRequest | OAuthRefusal:
     """The request, or the first check's refusal. `body` is None when it was not read: a
     Content-Length over TOKEN_BODY_MAX_BYTES, or none a number. `realm` is the app's, named in
-    the challenge of a 401 (challenge)."""
+    the challenge of a 401 (challenge); a realm the header cannot carry is a ValueError, raised
+    on every call so a misconfigured app fails on its first request, not its first 401."""
+    _require_realm(realm)
     pairs = _form(content_type, body)
     if isinstance(pairs, OAuthRefusal):
         return pairs
@@ -198,10 +203,16 @@ def _client_refusal(
 def challenge(authorization: str, realm: str) -> str:
     """RFC 6749 5.2: a client that authenticated in the Authorization header gets a 401 whose
     WWW-Authenticate matches the scheme it used (Basic when it named none we can echo). `realm`
-    is the app's own constant, never request input: it is written into the header unescaped."""
+    is the app's own; one with a `"`, `\\` or control character is a ValueError."""
+    _require_realm(realm)
     scheme = authorization.split(" ", 1)[0]
     shown = scheme if _SCHEME.fullmatch(scheme) else FALLBACK_SCHEME
     return f'{shown} realm="{realm}"'
+
+
+def _require_realm(realm: str) -> None:
+    if _REALM_FORBIDDEN.search(realm):
+        raise ValueError(f"realm {realm!r} has a quote, backslash or control character")
 
 
 def _grant_type_refusal(params: dict[str, str]) -> OAuthRefusal | None:

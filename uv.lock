@@ -396,7 +396,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "certifi", specifier = ">=2025.1.31" },
-    { name = "mcp-types", specifier = "==2.3.0" },
+    { name = "mcp-types", specifier = ">=2.3,<3" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "urllib3", specifier = ">=2.5,<3" },
 ]

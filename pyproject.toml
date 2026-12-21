@@ -4,10 +4,10 @@ version = "0.1.0"
 description = "The framework-free core of an MCP server with OAuth: the wire, CIMD clients, the token request and a hardened fetch."
 readme = "README.md"
 requires-python = ">=3.13"
-# A library: consumers resolve these with their own pins, so only mcp-types is exact (its models
-# ARE the wire, and a new version is a protocol change taken on purpose; decisions 2026-12-21).
+# A library: ranges only, so a consumer's own `mcp` (which pins mcp-types exactly) resolves with
+# us; each app's lockfile, and ours for the tests, pins the exact wire version (decisions 2026-12-21).
 dependencies = [
-    "mcp-types==2.3.0",
+    "mcp-types>=2.3,<3",
     "pydantic>=2.11,<3",
     # outbound.py's pinned fetch (SNI to a checked address, no redirects) and its CA bundle.
     "urllib3>=2.5,<3",

@@ -25,8 +25,8 @@ framework views, its store and its config, and passes app values in (`protocol.S
 - **`mcp_core` imports no web framework and not the `mcp` SDK** (`tests/unit/test_imports.py`).
   Framework adapters, when they come, are optional extras outside the core modules.
 - **Never a top-level `mcp` module or package** anywhere in this repo: it shadows the SDK.
-- Runtime dependencies stay `mcp-types` (exact pin), pydantic, urllib3 and certifi; `mcp` is
-  dev-only. A new runtime dependency is a decision with a `docs/decisions.md` entry.
+- Runtime dependencies stay `mcp-types`, pydantic, urllib3 and certifi; `mcp` is
+  dev-only. All are ranges (the lockfiles pin); a new one is a `docs/decisions.md` entry.
 - Consumers pin a commit: `mcp-core @ git+https://github.com/kashhq/mcp-core@<sha>`.
 
 ## Convention deltas

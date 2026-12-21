@@ -111,6 +111,14 @@ def test_unknown_parameters_are_ignored_even_repeated_or_odd():
     assert isinstance(parse(body=body), CodeExchange)
 
 
+@pytest.mark.parametrize("realm", ['a"b', "a\\b", "a\nb", "a\x00b"])
+def test_a_realm_the_challenge_cannot_quote_is_refused(realm):
+    with pytest.raises(ValueError, match="realm"):
+        token_request.parse(content_type=FORM, body=b"", authorization=None, realm=realm)
+    with pytest.raises(ValueError, match="realm"):
+        token_request.challenge("Basic x", realm)
+
+
 def test_client_authentication_is_invalid_client():
     in_header = parse(CODE, authorization="Basic YTpi")
     assert (in_header.error, in_header.status) == (INVALID_CLIENT, 401)

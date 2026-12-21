@@ -23,9 +23,10 @@ here; each consumer passes app values in (`ServerIdentity`, `max_body_bytes`, `r
 ## 2026-12-21 — Consumers pin a commit as a uv git dependency
 **Why**: no package index to run, and a SHA cannot move under a consumer.
 **Decision**: `mcp-core @ git+https://github.com/kashhq/mcp-core@<sha>`, built by `uv_build`.
-Runtime dependencies are ranges, but `mcp-types` is exact (its models are the wire).
-**Consequence**: a consumer upgrades by changing the SHA; an `mcp-types` bump is a protocol
-change made here, with the consumers moving together.
+Runtime dependencies are ranges, `mcp-types>=2.3,<3` included: the SDK `mcp` pins mcp-types to
+its own exact version, so an exact pin here would hold every consumer to our release cadence.
+**Consequence**: each app's lockfile pins the exact wire version (ours, `uv.lock`, for the
+tests); a consumer upgrades this library by changing the SHA.
 
 ## 2026-12-21 — Never a top-level `mcp` module; the core imports no web framework
 **Why**: a top-level `mcp` module or package shadows the SDK, so the interop test imports ours

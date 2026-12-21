@@ -50,3 +50,41 @@ both transitively through `requests`.
 **Decision**: declared as runtime ranges (`urllib3>=2.5,<3`, `certifi`), not an optional extra:
 every consumer serves OAuth. Re-deriving the reviewed fetch on stdlib was judged the worse trade.
 **Consequence**: nothing else in `mcp_core` may import them; a second user is a new decision.
+
+## 2026-12-21 — The MCP exchange is core; a framework adapter only reads and renders (#3)
+**Why**: the order (401, 429, 405, Origin, body cap, wire, tools) and the error mapping are the
+reviewed part; per-framework copies of them are how two apps shipped the same bugs.
+**Decision**: `endpoint.handle(Endpoint, Incoming) -> Reply` is framework-free and async;
+`mcp_core.starlette` (extra `[starlette]`) is request reading and response rendering. Its
+routes wrap an ASGI app: a Route given a plain function takes GET alone, even `methods=None`.
+**Consequence**: a Django adapter is a view over `handle` (asgiref `async_to_sync`), not a port.
+
+## 2026-12-21 — The request context exits cleanly on an answer, by its exception on a failure
+**Why**: consumers need a per-request database session reaching the authenticator and handlers.
+**Decision**: `Endpoint.context(incoming)` is entered once per request with a bearer token. Any
+reply that answers (ok, isError, 401, 429, 405) exits cleanly; a ProtocolError or a crash exits
+through the context, so commit-on-clean-exit rolls back a failed call. It must not suppress.
+**Consequence**: a handler that writes and then raises ToolError rolls back itself; a rate
+counter kept in the request's session would be rolled back with a failed call, so keep it out.
+
+## 2026-12-21 — A missing scope is an isError result; a 403 step-up is a deliberate non-goal
+**Why**: under PD-0017 a read-only grant is the person's choice. A 403 `insufficient_scope`
+makes hosted clients re-prompt for the consent the person declined.
+**Decision**: `has_scope(principal, tool.scope)` false is `MissingScopeError`, an isError
+result naming the scope; the handler never runs. tools/list lists every tool regardless.
+**Consequence**: a model learns which scope a write needs; no client is pushed to re-consent.
+
+## 2026-12-21 — A `Signer` seam, with a stdlib HMAC implementation
+**Why**: the consent field was `django.core.signing`; the core must import no framework.
+**Decision**: `signing.Signer` (sign for an audience; unsign under a max_age, raising
+`SignatureExpiredError` or `BadSignatureError`). `HmacSigner`: HMAC-SHA256 with a key derived per
+audience, MAC checked in constant time before any byte is decoded, a key of 32+ bytes, an
+injectable clock. No new dependency. `AuthorizeRequest.scopes` replaces an app's write flag.
+**Consequence**: a field signed by one app's Django signer does not read under HmacSigner.
+
+## 2026-12-21 — Interop runs in ci-unit: in-process, plus one real socket
+**Why**: the SDK client is the reference; a port or a sleep makes a test slow or flaky.
+**Decision**: the SDK client drives `tests/unit/demo_app.py` through httpx2's ASGITransport in
+both eras; one test boots uvicorn on a pre-bound port-0 socket in a thread, ready when its
+startup returns (an Event), for a modern call and a chunked body over the cap (~0.3 s).
+**Consequence**: a chunked-body test sends at most a few socket buffers, or the 413 races a reset.

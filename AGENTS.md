@@ -15,18 +15,21 @@ database, no image. devkit is pinned in `.devkit-rev` and materialized by `.devk
 ## Architecture
 The framework-free core of an MCP server with OAuth, shared by the apps that serve MCP: the
 JSON-RPC wire in both protocol eras (`protocol.py`), CIMD client rules (`clients.py`), the token
-request (`token_request.py`), the hardened fetch of a client's document (`outbound.py`) and the
-wire codes (`errors.py`). Pure functions over bytes, headers and values; each app keeps its
+request (`token_request.py`), the hardened fetch of a client's document (`outbound.py`), the wire
+codes (`errors.py`), the authorize request and its signed field (`consent.py`, `signing.py`),
+discovery (`discovery.py`), the client address (`addresses.py`), and the POST exchange in order
+(`endpoint.py`), with an optional Starlette adapter (`starlette.py`, extra `[starlette]`). Pure functions over bytes, headers and values; each app keeps its
 framework views, its store and its config, and passes app values in (`protocol.ServerIdentity`,
 `max_body_bytes`, the token request's `realm`). The map: [docs/architecture.md](docs/architecture.md).
 
 - **This repo is public.** Nothing deployment-specific lands here: no host, tailnet or LAN
   name, private address, path, person or app config. Those stay in each consumer.
 - **`mcp_core` imports no web framework and not the `mcp` SDK** (`tests/unit/test_imports.py`).
-  Framework adapters, when they come, are optional extras outside the core modules.
+  The one exception is an adapter behind its extra (`mcp_core.starlette`, listed in that test's
+  `ADAPTERS`); entry-path order and error mapping live in `endpoint.py`, never in an adapter.
 - **Never a top-level `mcp` module or package** anywhere in this repo: it shadows the SDK.
-- Runtime dependencies stay `mcp-types`, pydantic, urllib3 and certifi; `mcp` is
-  dev-only. All are ranges (the lockfiles pin); a new one is a `docs/decisions.md` entry.
+- Runtime dependencies stay `mcp-types`, pydantic, urllib3 and certifi (starlette only through
+  the extra); `mcp` is dev-only. All are ranges (the lockfiles pin); a new one is a `docs/decisions.md` entry.
 - Consumers pin a commit: `mcp-core @ git+https://github.com/kashhq/mcp-core@<sha>`.
 
 ## Convention deltas

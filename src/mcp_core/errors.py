@@ -1,6 +1,6 @@
 """The errors an MCP server answers with, and their wire codes.
 
-Three kinds reach an agent:
+Three kinds reach an agent (a fourth, ConfigError, stops an app's boot):
 - ProtocolError: the request itself is wrong (envelope, headers, version, method, params) or
   not allowed (auth, rate). Answered as a JSON-RPC error with an HTTP status.
 - ToolError: the tool ran and the domain said no (no such record, an illegal transition, a
@@ -42,6 +42,8 @@ HTTP_STATUS: dict[int, int] = {
     METHOD_NOT_ALLOWED: 405,
 }
 HTTP_OK = 200
+# A notification or a client's response: acknowledged with no body.
+HTTP_ACCEPTED = 202
 
 
 class McpError(Exception):
@@ -67,7 +69,19 @@ class ProtocolError(McpError):
 
 
 class ToolError(McpError):
-    """A domain refusal inside a tool, shown to the model as an isError result."""
+    """A domain refusal inside a tool, shown to the model as an isError result whose text is
+    `message`. `code`, when set, is also sent as `structuredContent: {"code": ...}` so an agent
+    can switch on it rather than on the text (a conflict's stable code)."""
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+class ConfigError(McpError):
+    """An app's configuration value is wrong. The message names the setting's key, never its
+    value (a URL's credentials would be in it); an app raises it at boot."""
 
 
 # The token endpoint's errors (RFC 6749 5.2, RFC 8707 for invalid_target), the wire's `error`.

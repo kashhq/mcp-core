@@ -100,22 +100,50 @@ def _json(raw: bytes) -> object:
         raise ProtocolError(jsonrpc.PARSE_ERROR, "Parse error") from err
 
 
-def decode(raw: bytes) -> jsonrpc.JSONRPCRequest | jsonrpc.JSONRPCNotification:
-    """One request or notification object. PARSE_ERROR for bytes that are not JSON;
-    INVALID_REQUEST for JSON that is not one message (a batch, a response, a bad envelope)."""
+# What one POST body may be. A client's response (to a server request we never send) is
+# acknowledged with 202 like a notification, as the SDK's transport does.
+type Message = (
+    jsonrpc.JSONRPCRequest
+    | jsonrpc.JSONRPCNotification
+    | jsonrpc.JSONRPCResponse
+    | jsonrpc.JSONRPCError
+)
+type _Shape = (
+    type[jsonrpc.JSONRPCRequest]
+    | type[jsonrpc.JSONRPCNotification]
+    | type[jsonrpc.JSONRPCResponse]
+    | type[jsonrpc.JSONRPCError]
+)
+
+
+def _shape(decoded: object) -> _Shape:
+    """The message kind the object claims to be, by its members (JSON-RPC 2.0: a notification is
+    a request object without an "id" member); anything else is judged as a request."""
+    if isinstance(decoded, dict):
+        if "method" in decoded:
+            return jsonrpc.JSONRPCRequest if "id" in decoded else jsonrpc.JSONRPCNotification
+        if "error" in decoded:
+            return jsonrpc.JSONRPCError
+        if "result" in decoded:
+            return jsonrpc.JSONRPCResponse
+    return jsonrpc.JSONRPCRequest
+
+
+def decode(raw: bytes) -> Message:
+    """One message. PARSE_ERROR for bytes that are not JSON; INVALID_PARAMS (with its id) for a
+    request or notification whose envelope is sound but whose params are not an object;
+    INVALID_REQUEST for JSON that is not one message (a batch, a bad envelope)."""
     decoded = _json(raw)
-    # JSON-RPC 2.0: a notification is a request object without an "id" member.
-    shape = (
-        jsonrpc.JSONRPCNotification
-        if isinstance(decoded, dict) and "id" not in decoded
-        else jsonrpc.JSONRPCRequest
-    )
     try:
-        return shape.model_validate(decoded)
+        return _shape(decoded).model_validate(decoded)
     except ValidationError as err:
+        if isinstance(decoded, dict) and all(e["loc"][:1] == ("params",) for e in err.errors()):
+            raise ProtocolError(
+                jsonrpc.INVALID_PARAMS, "params must be an object", request_id=decoded.get("id")
+            ) from err
         raise ProtocolError(
             jsonrpc.INVALID_REQUEST,
-            "the body must be a single JSON-RPC request or notification object",
+            "the body must be a single JSON-RPC request, notification or response object",
         ) from err
 
 

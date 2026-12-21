@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(make ci-quick)",
+      "Bash(make ci-lint)",
+      "Bash(make ci-unit)",
+      "Bash(make ci-guards)",
+      "Bash(make help)"
+    ],
+    "deny": ["Read(.env*)"]
+  }
+}

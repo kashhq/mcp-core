@@ -14,8 +14,15 @@ dependencies = [
     "certifi>=2025.1.31",
 ]
 
+[project.optional-dependencies]
+# mcp_core.starlette, the adapter for Starlette and FastAPI apps (decisions 2026-12-21). The
+# only framework mcp_core imports, and only from that module (tests/unit/test_imports.py).
+starlette = ["starlette>=1,<2"]
+
 [dependency-groups]
 dev = [
+    # The adapter's tests import it through the extra, as a consumer does.
+    "mcp-core[starlette]",
     "pytest>=8",
     "time-machine>=3.5",  # devkit clock shift (GATE_JOBS_CLOCK)
     "ruff>=0.11",
@@ -23,6 +30,13 @@ dev = [
     # The official SDK, for the interop test (issue #3). Never imported by mcp_core: it would
     # make the SDK a runtime dependency (tests/unit/test_imports.py).
     "mcp==2.3.0",
+    # The interop tests' transports: in-process (httpx2's ASGITransport) and a real socket.
+    "httpx2>=2.18",
+    "uvicorn>=0.38",
+    # The adapter's near-miss tests run a FastAPI app with a catch-all, as a consumer builds one.
+    "fastapi>=0.120",
+    # make ci-typecheck; the nodejs extra bundles node, so no download at check time.
+    "pyright[nodejs]>=1.1.400",
 ]
 
 [build-system]
@@ -36,6 +50,14 @@ extend = "devkit/lint/ruff.toml"
 
 [tool.ruff.lint.isort]
 known-first-party = ["mcp_core"]
+# tests/unit/demo_app.py, the tests' example consumer, imported by its siblings.
+known-local-folder = ["demo_app"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# make ci-typecheck. Standard, not strict: strict also fails the ported modules' JSON-shaped
+# values (decisions 2026-12-21, type gate).
+[tool.pyright]
+include = ["src/mcp_core"]
+typeCheckingMode = "standard"

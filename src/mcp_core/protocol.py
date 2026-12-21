@@ -18,7 +18,7 @@ the body, then the version, then the method (a method the version lacks is -3260
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 from urllib.parse import urlsplit
 
 import mcp_types as types
@@ -88,8 +88,11 @@ class Call:
 
 
 def origin_allowed(origin: str | None, host: str) -> bool:
-    """The spec's DNS-rebinding check: an Origin, when sent, must be the request's own host."""
-    return origin is None or urlsplit(origin).netloc.lower() == host.lower()
+    """The spec's DNS-rebinding check: an Origin, when sent, must be the request's own host. A
+    request with no Host can match no Origin (an opaque one, `null`, has no host either)."""
+    if origin is None:
+        return True
+    return bool(host) and urlsplit(origin).netloc.lower() == host.lower()
 
 
 def _json(raw: bytes) -> object:
@@ -100,23 +103,60 @@ def _json(raw: bytes) -> object:
         raise ProtocolError(jsonrpc.PARSE_ERROR, "Parse error") from err
 
 
-def decode(raw: bytes) -> jsonrpc.JSONRPCRequest | jsonrpc.JSONRPCNotification:
-    """One request or notification object. PARSE_ERROR for bytes that are not JSON;
-    INVALID_REQUEST for JSON that is not one message (a batch, a response, a bad envelope)."""
+# What one POST body may be. A client's response (to a server request we never send) is
+# acknowledged with 202 like a notification, as the SDK's transport does.
+type Message = (
+    jsonrpc.JSONRPCRequest
+    | jsonrpc.JSONRPCNotification
+    | jsonrpc.JSONRPCResponse
+    | jsonrpc.JSONRPCError
+)
+type _Shape = (
+    type[jsonrpc.JSONRPCRequest]
+    | type[jsonrpc.JSONRPCNotification]
+    | type[jsonrpc.JSONRPCResponse]
+    | type[jsonrpc.JSONRPCError]
+)
+
+
+def _shape(decoded: object) -> _Shape:
+    """The message kind the object claims to be, by its members (JSON-RPC 2.0: a notification is
+    a request object without an "id" member); anything else is judged as a request."""
+    if isinstance(decoded, dict):
+        if "method" in decoded:
+            return jsonrpc.JSONRPCRequest if "id" in decoded else jsonrpc.JSONRPCNotification
+        if "error" in decoded:
+            return jsonrpc.JSONRPCError
+        if "result" in decoded:
+            return jsonrpc.JSONRPCResponse
+    return jsonrpc.JSONRPCRequest
+
+
+def decode(raw: bytes) -> Message:
+    """One message. PARSE_ERROR for bytes that are not JSON; INVALID_PARAMS (with its id) for a
+    request whose envelope is sound but whose params are not an object; INVALID_REQUEST for
+    JSON that is not one message (a batch, a bad envelope). A notification whose params are not
+    an object decodes without them: a notification is never answered (JSON-RPC 2.0 section 4.1),
+    an error included, and the endpoint drops every one unread."""
     decoded = _json(raw)
-    # JSON-RPC 2.0: a notification is a request object without an "id" member.
-    shape = (
-        jsonrpc.JSONRPCNotification
-        if isinstance(decoded, dict) and "id" not in decoded
-        else jsonrpc.JSONRPCRequest
-    )
+    shape = _shape(decoded)
     try:
         return shape.model_validate(decoded)
     except ValidationError as err:
+        if not _only_params_invalid(decoded, err):
+            raise ProtocolError(
+                jsonrpc.INVALID_REQUEST,
+                "the body must be a single JSON-RPC request, notification or response object",
+            ) from err
+        if shape is jsonrpc.JSONRPCNotification:
+            return jsonrpc.JSONRPCNotification.model_validate(decoded | {"params": None})
         raise ProtocolError(
-            jsonrpc.INVALID_REQUEST,
-            "the body must be a single JSON-RPC request or notification object",
+            jsonrpc.INVALID_PARAMS, "params must be an object", request_id=decoded.get("id")
         ) from err
+
+
+def _only_params_invalid(decoded: object, err: ValidationError) -> TypeGuard[dict[str, Any]]:
+    return isinstance(decoded, dict) and all(e["loc"][:1] == ("params",) for e in err.errors())
 
 
 def unsupported(requested: str, request_id: jsonrpc.RequestId | None = None) -> ProtocolError:

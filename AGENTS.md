@@ -15,18 +15,21 @@ database, no image. devkit is pinned in `.devkit-rev` and materialized by `.devk
 ## Architecture
 The framework-free core of an MCP server with OAuth, shared by the apps that serve MCP: the
 JSON-RPC wire in both protocol eras (`protocol.py`), CIMD client rules (`clients.py`), the token
-request (`token_request.py`), the hardened fetch of a client's document (`outbound.py`) and the
-wire codes (`errors.py`). Pure functions over bytes, headers and values; each app keeps its
+request (`token_request.py`), the hardened fetch of a client's document (`outbound.py`), the wire
+codes (`errors.py`), the authorize request and its signed field (`consent.py`, `signing.py`),
+discovery (`discovery.py`), the client address (`addresses.py`), and the POST exchange in order
+(`endpoint.py`), with an optional Starlette adapter (`starlette.py`, extra `[starlette]`). Pure functions over bytes, headers and values; each app keeps its
 framework views, its store and its config, and passes app values in (`protocol.ServerIdentity`,
 `max_body_bytes`, the token request's `realm`). The map: [docs/architecture.md](docs/architecture.md).
 
 - **This repo is public.** Nothing deployment-specific lands here: no host, tailnet or LAN
   name, private address, path, person or app config. Those stay in each consumer.
 - **`mcp_core` imports no web framework and not the `mcp` SDK** (`tests/unit/test_imports.py`).
-  Framework adapters, when they come, are optional extras outside the core modules.
+  The one exception is an adapter behind its extra (`mcp_core.starlette`, listed in that test's
+  `ADAPTERS`); entry-path order and error mapping live in `endpoint.py`, never in an adapter.
 - **Never a top-level `mcp` module or package** anywhere in this repo: it shadows the SDK.
-- Runtime dependencies stay `mcp-types`, pydantic, urllib3 and certifi; `mcp` is
-  dev-only. All are ranges (the lockfiles pin); a new one is a `docs/decisions.md` entry.
+- Runtime dependencies stay `mcp-types`, pydantic, urllib3 and certifi (starlette only through
+  the extra); `mcp` is dev-only. All are ranges (the lockfiles pin); a new one is a `docs/decisions.md` entry.
 - Consumers pin a commit: `mcp-core @ git+https://github.com/kashhq/mcp-core@<sha>`.
 
 ## Convention deltas
@@ -39,15 +42,16 @@ Every check is one Makefile `ci-*` target; the hooks and the plan call them and 
 | Target | Runs |
 |---|---|
 | `make install` | once per checkout or worktree: devkit, `uv sync`, `core.hooksPath=.githooks` |
-| `make ci-quick` | devkit, toolchain, docs, release, workflows, layer and guard checks, secrets, ruff lint and format, cognitive ≤ 15 |
+| `make ci-quick` | devkit, toolchain, docs, release, workflows, layer and guard checks, secrets, ruff lint and format, cognitive ≤ 15, `ci-typecheck` |
+| `make ci-typecheck` | pyright, standard mode, over `src/mcp_core` (`[tool.pyright]`) |
 | `make ci-unit` | hermetic pytest (`tests/unit`) |
 
 `ci-db`, `ci-e2e`, `ci-image` and `ci-smoke` are `exit 2` stubs that say why; the gate plan
-skips them. No type checker yet: a `ci-typecheck` goes into `ci-quick` and pre-push.
+skips them.
 
 ## CI and the PR gate
 - No GitHub Actions and no pre-merge gate: a PR merges after one review round. The hooks run
-  `scripts/ci/hooks.conf` (pre-commit `ci-guards secrets-staged ci-lint`, pre-push `ci-unit`);
+  `scripts/ci/hooks.conf` (pre-commit `ci-guards secrets-staged ci-lint`, pre-push `ci-typecheck ci-unit`);
   never `--no-verify`.
 - `scripts/ci/gate_plan.sh` sets `GATE_PUBLIC=1`, so `devkit-check` fails on homelab topology.
 - Never edit `devkit/` here; change devkit upstream, then `make devkit-sync`.

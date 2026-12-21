@@ -41,3 +41,11 @@ refused by the rules here, so the bound cannot differ per app.
 constants a consumer's store sizes its columns from. The server's name, release, instructions,
 upload cap and realm are passed in.
 **Consequence**: a store column narrower than these refuses input the core accepted.
+
+## 2026-12-21 — urllib3 and certifi are runtime dependencies, for outbound.py alone
+**Why**: the CIMD fetch (`outbound.py`) pins its connection to the checked address with SNI and no
+redirects, which needs urllib3's pool and certifi's CA bundle. Kitchen never declared them: it got
+both transitively through `requests`.
+**Decision**: declared as runtime ranges (`urllib3>=2.5,<3`, `certifi`), not an optional extra:
+every consumer serves OAuth. Re-deriving the reviewed fetch on stdlib was judged the worse trade.
+**Consequence**: nothing else in `mcp_core` may import them; a second user is a new decision.

@@ -107,3 +107,49 @@ ci-quick and pre-push. Standard, not strict: strict adds ~27 Unknown-type findin
 values in the ported modules (consent, outbound, discovery, protocol, token_request), not
 touched in this round. Fix narrowing by restructuring or a TypeGuard; never `type: ignore`/cast.
 **Consequence**: going strict is its own change, over those modules.
+
+## 2026-12-22 — Store Protocol: the order is code, each statement is the app's SQL (#4)
+**Why**: kitchen and closet hand-wrote the exchange and refresh; both reviews found the same races.
+**Decision**: `grants.Grants` holds the order once, over `store.Tx`: checks, lock then claim,
+refusals as values, a rotation revoking only its own grant, prunes in their own transactions,
+`Lifetimes`. `mcp_core.testing` proves each app's SQL on its Postgres: one keyed UPDATE per claim
+and rotation (only the row's columns in the WHERE), the account `FOR UPDATE`, the cap's count, the
+retired family, the label savepoint, time only from parameters.
+**Consequence**: a rule an app's SQL can break gets a suite test and a broken store in
+`tests/db/test_broken_stores.py`.
+
+## 2026-12-22 — Lock order is fixed: the account row, then its codes and tokens
+**Why**: PD-0020 asks for account deletion's order. An `ON DELETE CASCADE` (closet, Locus) locks the
+account first; kitchen's Django Collector deletes codes before `auth_user`.
+**Decision**: account first, in `grants.py`. The suite races an exchange against the app's real
+`delete_account`; a code-first store deadlocks. Kitchen: a `pre_delete` receiver (`sender=User`)
+that `select_for_update()`s the user; the Collector sends it in its atomic block before any DELETE,
+and a listener disables fast delete.
+**Consequence**: every writer of an account's rows locks the account first.
+
+## 2026-12-22 — Async only; typed ids; the suite is a base class run on its own loop
+**Why**: a sync twin would duplicate the reviewed orchestration; ids differ (kitchen int, Locus
+UUID).
+**Decision**: `Store[A, G]`/`Tx[A, G]` are async (kitchen: one `sync_to_async` per transaction).
+`OAuthRefusal[G]` is invariant (3.13's dataclass `__replace__` takes G), so `Grants` builds each
+refusal at its return. `StoreConformance` tests are sync and `asyncio.run` their bodies, the harness
+opened inside that loop.
+**Consequence**: extra `[testing]` is pytest only; `tests/db` (psycopg 3, dev-only) on
+`throwaway_pg.sh`.
+
+## 2026-12-22 — A bar on the row, static mints and non-waiting prunes in the store (#7 review)
+**Why**: kitchen refuses a grant whose user left its space (`_membership`, `_member_refusal`);
+static tokens must count toward the cap (Codex on #7); a prune waiting on a deletion's rows deadlocks.
+**Decision**: `Tx.code_allowed` after the checks, `Rotated.allowed` (refuse, revoke this grant),
+`Token.allowed`; `Grants.mint_static` under the account lock; prunes `FOR UPDATE SKIP LOCKED`;
+rotate/retire/revoke/touch/find_token never lock the account, FK checks included. Each has a suite
+test and a broken store; `Harness.disallow` returns False for an app with no bar (tests skip).
+**Consequence**: kitchen's membership is its `code_allowed`/`allowed` SQL; its CLI mints through core.
+
+## 2026-12-22 — The claim compares the process clock, not PD-0020's "database clock"
+**Why**: PD-0020 says a code's expiry is checked against the database clock. The gate's clock-shift
+tiers move only the process clock, so a store reading `now()` would be untested there
+and drift from the `now` every other check uses.
+**Decision**: every store statement takes `now` as a parameter, the claim's `expires_at > now`
+included; the suite fails a store that reads `now()` at either epoch.
+**Consequence**: owner: PD-0020 amendment needed.

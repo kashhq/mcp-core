@@ -13,7 +13,7 @@ Every message is ours, never an exception's text or foreign input.
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Never
 
 from mcp_types import jsonrpc
 
@@ -96,17 +96,18 @@ OAUTH_UNAUTHORIZED = 401
 
 
 @dataclass(frozen=True)
-class OAuthRefusal:
+class OAuthRefusal[G = Never]:
     """Why the token endpoint issues nothing. `error` is RFC 6749's word; `reason` names the check
     for the log line, never the answer (constant text, ours). `known_grant`: the request presented
     a real grant's credential (a used code, or a live, revoked, idle, reused or another client's
     refresh token), so past the refusal budget it stays this answer, never the 429 (PD-0022), and
-    its client learns to reconnect. `token_id` is that grant's, for the log. `challenge` is the
-    401's WWW-Authenticate, when the client authenticated in the Authorization header."""
+    its client learns to reconnect. `token_id` is that grant's, for the log: `G` is the store's
+    grant id (store.Store); the token request's own refusals name none (`Never`). `challenge` is
+    the 401's WWW-Authenticate, when the client authenticated in the Authorization header."""
 
     error: str
     reason: str
     status: int = OAUTH_BAD_REQUEST
     known_grant: bool = False
-    token_id: int | None = None
+    token_id: G | None = None
     challenge: str | None = None

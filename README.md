@@ -48,7 +48,9 @@ whose view adapts `endpoint.handle` as `mcp_core/starlette.py` does).
   Setting(key, site_url), allowed_hosts=..., scopes=...)`, `addresses.trusted_networks(raw,
   key=...)`, `protocol.ServerIdentity`, and `protocol.max_body_bytes(largest_upload)`. A wrong
   value raises `errors.ConfigError` naming its key.
-- **The store and the sign-in check** stay the app's (the store Protocol comes with #4).
+- **A store** for OAuth's grants: `store.Store[A, G]`, over the app's own tables and SQL, with its
+  account id `A` and grant id `G` (below). The sign-in check (password, or SSO step-up) stays the
+  app's; it hands `grants.Grants.issue_code` the approved `Consent`.
 
 **What it gets**
 ```python
@@ -65,6 +67,8 @@ app = Starlette(routes=[*discovery_routes(oauth, rate_limit=per_address),
   after them never answers one. Exactly those: any other near miss (`/mcpx`) is the app's
   catch-all's to answer.
 - A rate hook's wait as a Retry-After of 1 to 3600 seconds, whatever it returned (NaN included).
+- OAuth's grants in their fixed order over the app's store (`grants.Grants`, below), and the
+  suite that proves the store's SQL (`mcp_core.testing`, extra `[testing]`).
 - The authorize request's checks and its signed field (`consent.py`), the token request's
   (`token_request.py`), CIMD clients (`clients.py`) and the hardened fetch (`outbound.py`).
 
@@ -73,12 +77,54 @@ catch-all. Never give the MCP route Starlette's `max_body_size` below the endpoi
 would answer 413 in plain text. A Django view calls `endpoint.handle` through asgiref's
 `async_to_sync`.
 
+### The store
+`Grants(store, audience=public_mcp_url, access_prefix="app_", refresh_prefix="appr_")` runs the
+consent's code, the exchange, the refresh, the bearer check and revoke in their fixed order; each
+step is one statement of the app's `Tx` (`store.py` states the rule each must hold). Times are
+parameters (`now`, the app's clock); a store never reads the database's `now()`.
+
+- **One connection per transaction.** `transaction()` takes its own connection (an async app's
+  pool's) and runs one database transaction, committed on a clean exit. The ops of one `Tx` run on
+  that connection one after another: never `gather` them.
+- **Lock order:** `lock_account` is `SELECT ... FOR UPDATE` of the account row, and the app's
+  account deletion must lock that row before the account's codes and tokens. An
+  `ON DELETE CASCADE` does. Django's Collector deletes the children first, so a Django app adds a
+  `pre_delete` receiver (`sender=User`) that `select_for_update()`s the user row: the Collector
+  sends it inside its atomic block before any DELETE, and a listener turns off the fast-delete path.
+- **The fingerprint** is the app's opaque stamp of the credential (a password hash's digest, an
+  SSO credential's epoch), read by `lock_account` and `find_token`; a new one ends every code and
+  token of the old.
+- **Sync Django:** the whole transaction and its ops run inside ONE
+  `sync_to_async(thread_sensitive=True)` call, so `atomic()` and the queries share a thread. Under
+  `ATOMIC_REQUESTS` the block is a savepoint of the request's transaction, so the view must not
+  turn a refusal into an exception (the claim must commit). The suite needs real commits on
+  several connections: never a `TestCase`.
+- **Postgres 14 or newer** (the suite runs here on 18).
+
+**Proving it:** install `mcp-core[testing]` and subclass the suite in the db tier:
+
+```python
+from mcp_core.testing.conformance import StoreConformance
+
+class TestAppStore(StoreConformance):
+    @pytest.fixture
+    def harness(self) -> HarnessFactory[UUID, UUID]:
+        return lambda: app_harness(database_url)  # an async context manager
+```
+
+The factory is opened inside the suite's own event loop (each test runs `asyncio.run`), so it
+opens its pool there, and empties the tables. Its harness gives `store`, `create_account`,
+`change_credential`, `deactivate`, the app's real `delete_account` and `lock_waiters`. That
+`LOCK_WAITERS_SQL` count must see other sessions: the test role is the store's, or has
+`pg_read_all_stats`. `tests/db/reference_store.py` is a worked example in plain SQL.
+
 ## Commands
 Every check is one Makefile `ci-*` target; the hooks and the plan call them and nothing else.
 The full table is in [AGENTS.md](AGENTS.md#commands). The everyday ones:
 
 - `make ci-quick`: guards, lint, format (the pre-commit hook), and pyright (pre-push).
 - `make ci-unit`: hermetic tests.
+- `make ci-db`: the store conformance suite on a throwaway Postgres (Docker).
 - `make devkit-sync`: take the latest devkit.
 
 ## Architecture

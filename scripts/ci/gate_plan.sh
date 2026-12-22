@@ -5,7 +5,7 @@
 #
 #   *.md, docs/** only                 -> docs (docs-check)
 #   devkit/, .devkit-rev, hooks only   -> quick (it runs docs-check and every guard)
-#   src/, tests/, anything else        -> quick + clock-unit + unit
+#   src/, tests/, anything else        -> quick + clock-unit/-db (each at +30d, +365d) + unit + db
 GATE_SLUG=kashhq/mcp-core
 # A public repo: devkit-check fails on homelab topology (host names, private addresses, NAS
 # paths), which never lands here (decisions 2026-12-21, public repo).
@@ -13,18 +13,18 @@ GATE_PUBLIC=1
 
 GATE_JOBS_QUICK="quick ci-quick"
 GATE_JOBS_DOCS="docs docs-check"
-GATE_JOBS_BACKEND="unit ci-unit"
+# db: the store conformance suite against the reference store, on a throwaway Postgres.
+GATE_JOBS_BACKEND="unit ci-unit|db ci-db PG_CONTAINER=mcp-core-gate-$PR-pg"
 # The unit tier again with the wall clock 30 and 365 days ahead, so a test that rots with real
 # time fails the day it is written (devkit/bin/tier_guard.sh "Clock shift").
-GATE_JOBS_CLOCK="clock-unit ci-unit"
-# No job needs Docker: there is no database tier and no image.
-GATE_DOCKER_GROUPS=""
+GATE_JOBS_CLOCK="clock-unit ci-unit|clock-db ci-db PG_CONTAINER=mcp-core-gate-$PR-clock-pg"
+# The db tiers boot throwaway_pg.sh; there is no image.
+GATE_DOCKER_GROUPS="BACKEND CLOCK"
 # How main ships (devkit README "Deploy kinds"): consumers pin a commit by SHA, so nothing
 # deploys it.
 DEPLOY_KINDS=tooling
 
 gate_plan() {
-  skip db "no database: each consumer runs the store suite against its own (ci-db is a stub)"
   skip e2e "a library has no browser tier (ci-e2e is a stub)"
   skip image "no image is published: consumers pin a commit by SHA"
   devkit_default_gate_plan

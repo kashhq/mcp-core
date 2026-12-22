@@ -18,11 +18,14 @@ dependencies = [
 # mcp_core.starlette, the adapter for Starlette and FastAPI apps (decisions 2026-12-21). The
 # only framework mcp_core imports, and only from that module (tests/unit/test_imports.py).
 starlette = ["starlette>=1,<2"]
+# mcp_core.testing, the store conformance suite a consumer runs in its db tier (decisions
+# 2026-12-22, store Protocol). The core never imports it.
+testing = ["pytest>=8"]
 
 [dependency-groups]
 dev = [
-    # The adapter's tests import it through the extra, as a consumer does.
-    "mcp-core[starlette]",
+    # The adapter's tests and tests/db import the extras as a consumer does.
+    "mcp-core[starlette,testing]",
     "pytest>=8",
     "time-machine>=3.5",  # devkit clock shift (GATE_JOBS_CLOCK)
     "ruff>=0.11",
@@ -37,6 +40,8 @@ dev = [
     "fastapi>=0.120",
     # make ci-typecheck; the nodejs extra bundles node, so no download at check time.
     "pyright[nodejs]>=1.1.400",
+    # tests/db's reference store, the conformance suite's proof here (make ci-db).
+    "psycopg[binary,pool]>=3.2",
 ]
 
 [build-system]
@@ -51,7 +56,7 @@ extend = "devkit/lint/ruff.toml"
 [tool.ruff.lint.isort]
 known-first-party = ["mcp_core"]
 # tests/unit/demo_app.py, the tests' example consumer, imported by its siblings.
-known-local-folder = ["demo_app"]
+known-local-folder = ["demo_app", "reference_store"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

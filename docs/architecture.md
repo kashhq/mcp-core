@@ -7,8 +7,9 @@
 ## Overview
 A library of pure functions an MCP server's HTTP views call: bytes, headers and values in, a
 parsed value or a refusal out, plus the async exchange that runs them in order (`endpoint.py`)
-and an optional Starlette adapter over it. It holds no state, opens no database and reads no
-settings; the one I/O it does is `outbound.fetch_public_json`, and the app's own hooks.
+and an optional Starlette adapter over it, and OAuth's grants run in order over the app's store.
+It holds no state, opens no database and reads no settings; the one I/O it does is
+`outbound.fetch_public_json`, and the app's own hooks and store.
 
 ## Components
 | Path | Owns |
@@ -23,7 +24,11 @@ settings; the one I/O it does is `outbound.fetch_public_json`, and the app's own
 | `src/mcp_core/addresses.py` | the client address from X-Forwarded-For and the peer, past the trusted proxies |
 | `src/mcp_core/endpoint.py` | the MCP POST exchange, framework-free and async: token, rate, method, Origin, body cap, wire, tools, one `CallLog`; the `Tool` table, `Endpoint`, `Incoming`, `Reply` |
 | `src/mcp_core/starlette.py` | extra `[starlette]`: `mcp_routes` (every method reaches the endpoint; `<path>/` a JSON 404) and `discovery_routes` (one `/.well-known` Mount plus the bare prefix, JSON 404s) |
+| `src/mcp_core/store.py` | the store Protocol (`Store[A, G]`, `Tx[A, G]`): the rows and single statements an app's SQL implements, and the rules each must hold; `Lifetimes` |
+| `src/mcp_core/grants.py` | `Grants`, the order over the store: the consent's code, the exchange (account locked, then the code claimed), the refresh (one keyed rotation, reuse revokes), the bearer check, revoke, the lazy prunes; PKCE S256 |
+| `src/mcp_core/testing/` | extra `[testing]`: `conformance.StoreConformance`, the suite a consumer subclasses with its `harness` fixture; `harness.py`, the harness Protocol and the barrier that races two real transactions |
 | `src/mcp_core/errors.py` | JSON-RPC codes and their HTTP statuses, `ProtocolError`, `ToolError`, RFC 6749 errors and `OAuthRefusal` |
+| `tests/db/` | the suite against the reference store (psycopg 3, plain SQL), and broken stores that each fail the race, lock-order or clock test they break; `make ci-db` |
 | `tests/unit/` | hermetic tests; `outbound` is tested through its `resolve` and `connection_pool` seams, never the network; `demo_app.py` is a consumer on the adapter, which `test_interop.py` drives with the SDK client in-process and over a loopback socket |
 | `scripts/ci/` | the gate plan (`gate_plan.sh`), the hook steps (`hooks.conf`), the layer stack and structure rules |
 | `devkit/` | pinned delivery tooling, materialized from `.devkit-rev`, never edited here |
@@ -39,7 +44,8 @@ Its consent view checks the query with `consent.check_authorize_query` and carri
 `consent.sign`'s field. Its authorize view checks `clients.client_id_url`,
 fetches with `outbound.fetch_public_json`, reads with `clients.read_metadata` and matches with
 `clients.redirect_matches`. Its token view hands headers and body to `token_request.parse`, then
-the grant to its own store.
+the grant to `Grants.exchange` or `Grants.refresh` over its store, and answers `Issued.answer()`
+or the refusal. Its MCP view's `authenticate` is `Grants.authenticate`.
 
 ## Runtime
 Runs inside the consumer's process. Dependencies: `mcp-types`, pydantic, urllib3, certifi;

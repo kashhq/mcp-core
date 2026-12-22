@@ -107,3 +107,32 @@ ci-quick and pre-push. Standard, not strict: strict adds ~27 Unknown-type findin
 values in the ported modules (consent, outbound, discovery, protocol, token_request), not
 touched in this round. Fix narrowing by restructuring or a TypeGuard; never `type: ignore`/cast.
 **Consequence**: going strict is its own change, over those modules.
+
+## 2026-12-22 — Store Protocol: the order is code, each statement is the app's SQL (#4)
+**Why**: kitchen and closet hand-wrote the exchange and refresh; both reviews found the same races.
+**Decision**: `grants.Grants` holds the order once, over `store.Tx`: checks, lock then claim,
+refusals as values, a rotation revoking only its own grant, prunes in their own transactions,
+`Lifetimes`. `mcp_core.testing` proves each app's SQL on its Postgres: one keyed UPDATE per claim
+and rotation (only the row's columns in the WHERE), the account `FOR UPDATE`, the cap's count, the
+retired family, the label savepoint, time only from parameters.
+**Consequence**: a rule an app's SQL can break gets a suite test and a broken store in
+`tests/db/test_broken_stores.py`.
+
+## 2026-12-22 — Lock order is fixed: the account row, then its codes and tokens
+**Why**: PD-0020 asks for account deletion's order. An `ON DELETE CASCADE` (closet, Locus) locks the
+account first; kitchen's Django Collector deletes codes before `auth_user`.
+**Decision**: account first, in `grants.py`. The suite races an exchange against the app's real
+`delete_account`; a code-first store deadlocks. Kitchen: a `pre_delete` receiver (`sender=User`)
+that `select_for_update()`s the user; the Collector sends it in its atomic block before any DELETE,
+and a listener disables fast delete.
+**Consequence**: every writer of an account's rows locks the account first.
+
+## 2026-12-22 — Async only; typed ids; the suite is a base class run on its own loop
+**Why**: a sync twin would duplicate the reviewed orchestration; ids differ (kitchen int, Locus
+UUID).
+**Decision**: `Store[A, G]`/`Tx[A, G]` are async (kitchen: one `sync_to_async` per transaction).
+`OAuthRefusal[G]` is invariant (3.13's dataclass `__replace__` takes G), so `Grants` builds each
+refusal at its return. `StoreConformance` tests are sync and `asyncio.run` their bodies, the harness
+opened inside that loop.
+**Consequence**: extra `[testing]` is pytest only; `tests/db` (psycopg 3, dev-only) on
+`throwaway_pg.sh`.

@@ -31,7 +31,8 @@ SHELL := devkit/bin/toolchain_shell.sh
 #   ci-lint      ruff lint + format --check, cognitive ≤ 15 (pre-commit)
 #   ci-typecheck pyright over src/mcp_core                (pre-push)
 #   ci-unit      pytest tests/unit, hermetic              (gate; pre-push)
-#   ci-db, ci-e2e, ci-image, ci-smoke  stubs: a library has no database, browser or image tier.
+#   ci-db        pytest tests/db on a throwaway Postgres: the store suite (gate; never a hook)
+#   ci-e2e, ci-image, ci-smoke  stubs: a library has no browser or image tier.
 #   Each exits 2 and says so; the gate plan skips them with a note. Replace, never alias.
 # ---------------------------------------------------------------------------------------
 
@@ -42,6 +43,7 @@ help:
 	@echo "make ci-lint         — ruff lint + ruff format --check + no function over cognitive 15"
 	@echo "make ci-typecheck    — pyright over src/mcp_core (pre-push)"
 	@echo "make ci-unit         — hermetic pytest (tests/unit)"
+	@echo "make ci-db           — the store conformance suite on a throwaway Postgres (needs Docker)"
 	@echo "make devkit-sync     — pin the latest kashhq/devkit main in .devkit-rev"
 
 # Never let a CI job rewrite uv.lock: a stale lock must fail, not silently re-resolve. Locked, not
@@ -81,9 +83,15 @@ TIER := devkit/bin/tier_guard.sh
 ci-unit: ci-deps
 	$(TIER) unit -- uv run pytest tests/unit -q
 
-# The store conformance suite (issue #4) runs in each consumer, against its own Postgres.
-ci-db:
-	@echo "ci-db: mcp-core has no database; each consumer runs the store suite on its own (see AGENTS.md)" >&2; exit 2
+# The store conformance suite against the reference store (tests/db), on one throwaway
+# Postgres per run at the fleet's major (postgres:18). The plan may pass PG_CONTAINER; outside it
+# the name carries this checkout's lane (throwaway_pg.sh `name`), so two worktrees never share one.
+PG := devkit/bin/throwaway_pg.sh
+PG_CONTAINER ?= $(shell $(PG) name mcp-core-test-pg)
+
+ci-db: ci-deps
+	@trap '$(PG) down $(PG_CONTAINER)' EXIT; $(PG) up $(PG_CONTAINER) >/dev/null && \
+	  TEST_DATABASE_URL="$$($(PG) url $(PG_CONTAINER))" $(TIER) db -- uv run pytest tests/db -q
 
 ci-e2e:
 	@echo "ci-e2e: mcp-core is a library and has no browser tier (see AGENTS.md)" >&2; exit 2

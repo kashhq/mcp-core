@@ -17,9 +17,9 @@ code 32 random bytes; the store keeps only their sha256. With 256 random bits a 
 enough: a slow hash defends guessable secrets.
 
 Logged (`mcp_core`): `oauth code issued` or `refused`, `oauth grant issued`, `oauth grant
-refreshed`, `token revoked` (with its reason) and each prune's count at info; `oauth code reuse`
-and `oauth refresh reuse` at warning. Ids, hosts, labels and scopes; never a code, a verifier or
-a token.
+refreshed`, `static token minted` or `refused`, `token revoked` (with its reason) and each
+prune's count at info; `oauth code reuse` and `oauth refresh reuse` at warning. Ids, hosts,
+labels and scopes; never a code, a verifier or a token.
 """
 
 import base64
@@ -41,6 +41,7 @@ from mcp_core.store import (
     Lifetimes,
     NewCode,
     NewGrant,
+    NewStatic,
     RefreshHolder,
     Rotated,
     Rotation,
@@ -59,10 +60,13 @@ _PREFIX = re.compile(r"[a-z][a-z0-9]{0,15}_")
 # RFC 7636 4.1: 43 to 128 unreserved characters.
 _VERIFIER = re.compile(r"[A-Za-z0-9\-._~]{43,128}")
 
-# Why issue_code wrote no code (the consent page keys its copy by them).
+# Why issue_code wrote no code, or mint_static minted no token (the app keys its copy by them).
 ACCOUNT_INACTIVE = "account_inactive"
 LABEL_IN_USE = "label_in_use"
 TOKENS_FULL = "tokens_full"
+
+# The refusal when the app's bar on the row (Tx.code_allowed, Rotated.allowed) says no.
+NOT_ALLOWED = "no longer allowed"
 
 
 def digest(secret: str) -> str:
@@ -92,6 +96,14 @@ class Consent[A]:
 @dataclass(frozen=True)
 class ConsentRefused:
     reason: str  # ACCOUNT_INACTIVE, LABEL_IN_USE or TOKENS_FULL
+
+
+@dataclass(frozen=True)
+class StaticToken[G]:
+    """A minted static token: its row, and its secret in the clear once (the app shows it)."""
+
+    grant: GrantRow[G]
+    secret: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -182,17 +194,11 @@ class Grants[A, G]:
     async def _write_code(
         self, tx: Tx[A, G], consent: Consent[A], code_hash: str, now: datetime
     ) -> ConsentRefused | None:
-        account = await tx.lock_account(consent.account)
-        if account is None or not account.active:
-            return ConsentRefused(ACCOUNT_INACTIVE)
-        client = consent.request.client_id
-        if await tx.label_held(consent.account, consent.label, except_client=client):
-            return ConsentRefused(LABEL_IN_USE)
-        if not await self.has_room(
-            tx, consent.account, account.fingerprint, now, except_client=client
-        ):
-            return ConsentRefused(TOKENS_FULL)
         request = consent.request
+        client = request.client_id
+        account = await self._admitted(tx, consent.account, consent.label, now, client)
+        if isinstance(account, ConsentRefused):
+            return account
         await tx.insert_code(
             NewCode(
                 code_hash=code_hash,
@@ -210,6 +216,22 @@ class Grants[A, G]:
         )
         return None
 
+    async def _admitted(
+        self, tx: Tx[A, G], account_id: A, label: str, now: datetime, except_client: str | None
+    ) -> Account | ConsentRefused:
+        """The account, locked, if it may take one more token labelled `label`: active, the
+        label free and the cap not full (`except_client`'s grant counting for neither)."""
+        account = await tx.lock_account(account_id)
+        if account is None or not account.active:
+            return ConsentRefused(ACCOUNT_INACTIVE)
+        if await tx.label_held(account_id, label, except_client=except_client):
+            return ConsentRefused(LABEL_IN_USE)
+        if not await self.has_room(
+            tx, account_id, account.fingerprint, now, except_client=except_client
+        ):
+            return ConsentRefused(TOKENS_FULL)
+        return account
+
     async def has_room(
         self,
         tx: Tx[A, G],
@@ -221,7 +243,7 @@ class Grants[A, G]:
     ) -> bool:
         """Whether the account may hold one more live token of its current credential
         (`fingerprint`, as `lock_account` read it). Only under that lock is it still true at the
-        insert; an app's static mint calls it so."""
+        insert."""
         counted = await tx.count_toward_cap(
             account,
             fingerprint=fingerprint,
@@ -231,14 +253,69 @@ class Grants[A, G]:
         )
         return counted < self.lifetimes.max_live
 
+    # ---------------------------------------------------------------- static tokens
+
+    async def mint_static(
+        self, account: A, now: datetime, *, label: str, scope: str, expires_at: datetime | None
+    ) -> StaticToken[G] | ConsentRefused:
+        """A static token (an app's CLI or settings page mints it): no client, no refresh, no
+        access hour; it lives until `expires_at` (None: until revoked) and never idles. Under
+        the account's lock, as a consent: refused for an inactive account, a label another
+        unrevoked token holds, or a full cap, which it counts toward."""
+        secret = self.access_prefix + secrets.token_urlsafe(SECRET_BYTES)
+        async with self.store.transaction() as tx:
+            minted = await self._mint_static(tx, account, secret, now, label, scope, expires_at)
+        if isinstance(minted, ConsentRefused):
+            log.info(
+                "static token refused",
+                extra={"account_id": str(account), "reason": minted.reason},
+            )
+            return minted
+        log.info(
+            "static token minted",
+            extra={
+                "token_id": str(minted.id),
+                "account_id": str(account),
+                "label": label,
+                "scope": scope,
+            },
+        )
+        return StaticToken(grant=minted, secret=secret)
+
+    async def _mint_static(
+        self,
+        tx: Tx[A, G],
+        account_id: A,
+        secret: str,
+        now: datetime,
+        label: str,
+        scope: str,
+        expires_at: datetime | None,
+    ) -> GrantRow[G] | ConsentRefused:
+        account = await self._admitted(tx, account_id, label, now, None)
+        if isinstance(account, ConsentRefused):
+            return account
+        return await tx.insert_static(
+            NewStatic(
+                token_hash=digest(secret),
+                account=account_id,
+                label=label,
+                scope=scope,
+                fingerprint=account.fingerprint,
+                created_at=now,
+                expires_at=expires_at,
+            )
+        )
+
     # ---------------------------------------------------------------- the exchange
 
     async def exchange(self, request: CodeExchange, now: datetime) -> Issued[G] | OAuthRefusal[G]:
         """grant_type=authorization_code, in one transaction that commits on every path: the
         code found, its account locked, then the code claimed (PD-0020's order), then the checks
-        (RFC 6749 4.1.3, RFC 7636 4.6), the cap and the mint. **A code is one attempt**: a wrong
-        client, redirect, resource or verifier, a credential changed since consent, an inactive
-        account, a full cap or a label taken each spend it, and a retry is reuse, which revokes
+        (RFC 6749 4.1.3, RFC 7636 4.6), the app's bar on the code's row, the cap and the mint.
+        **A code is one attempt**: a wrong client, redirect, resource or verifier, a credential
+        changed since consent, an inactive account, a row the app no longer allows, a full cap
+        or a label taken each spend it, and a retry is reuse, which revokes
         the grant the first use minted (RFC 6749 4.1.2). Accepted: a leaked code lets its
         holder end that grant, never use it."""
         await self._prune_retired(now)
@@ -261,7 +338,12 @@ class Grants[A, G]:
         if not await tx.claim_code(code_hash, now):
             return await self._unclaimed(tx, code_hash, code, now)
         refusal = _first_refusal(self._bound_checks(code, request, account))
-        return refusal or await self._mint(tx, code_hash, code, now)
+        if refusal is not None:
+            return refusal
+        # A statement, so after the checks that need none: a refused code reads no more.
+        if not await tx.code_allowed(code_hash):
+            return self._refused(NOT_ALLOWED)
+        return await self._mint(tx, code_hash, code, now)
 
     def _bound_checks(
         self, code: Code[A], request: CodeExchange, account: Account
@@ -376,14 +458,17 @@ class Grants[A, G]:
     async def _refusal_after_rotation(
         self, tx: Tx[A, G], rotated: Rotated[G], now: datetime
     ) -> OAuthRefusal[G] | None:
-        """What a rotated grant may no longer hold, judged after the UPDATE (never joined into
-        its WHERE: store.py). It revokes THIS grant alone: the rotation holds its row, and
+        """What a rotated grant may no longer hold (a changed credential, an inactive account, a
+        row the app no longer allows), judged after the UPDATE (never joined into its WHERE:
+        store.py). It revokes THIS grant alone: the rotation holds its row, and
         revoking the account's others here would wait on another refresh holding its own, a
         deadlock (kitchen #128). Each other token revokes itself at its own next use."""
         if rotated.fingerprint != rotated.account.fingerprint:
             reason = "credential changed"
         elif not rotated.account.active:
             reason = "account inactive"
+        elif not rotated.allowed:
+            reason = NOT_ALLOWED
         else:
             return None
         grant = rotated.grant.id
@@ -416,8 +501,9 @@ class Grants[A, G]:
     async def authenticate(self, secret: str, now: datetime) -> Token[A, G] | None:
         """The token in force whose secret this is, its use recorded (at most once per
         `touch_every`); None for anything else: not ours, unknown, revoked, expired, an access
-        token past its hour, an idle grant, an inactive account, or a credential changed since
-        the mint. The MCP view answers all alike, a 401 with error="invalid_token" (PD-0011)."""
+        token past its hour, an idle grant, an inactive account, a row the app no longer
+        allows, or a credential changed since the mint. The MCP view answers all alike, a 401
+        with error="invalid_token" (PD-0011)."""
         if not secret.startswith(self.access_prefix):
             return None
         async with self.store.transaction() as tx:
@@ -427,7 +513,7 @@ class Grants[A, G]:
         self, tx: Tx[A, G], token_hash: str, now: datetime
     ) -> Token[A, G] | None:
         token = await tx.find_token(token_hash, now)
-        if token is None or not token.holder.active:
+        if token is None or not token.holder.active or not token.allowed:
             return None
         if token.client_id is not None and token.last_seen <= now - self.lifetimes.idle:
             return None

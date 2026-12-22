@@ -25,10 +25,10 @@ It holds no state, opens no database and reads no settings; the one I/O it does 
 | `src/mcp_core/endpoint.py` | the MCP POST exchange, framework-free and async: token, rate, method, Origin, body cap, wire, tools, one `CallLog`; the `Tool` table, `Endpoint`, `Incoming`, `Reply` |
 | `src/mcp_core/starlette.py` | extra `[starlette]`: `mcp_routes` (every method reaches the endpoint; `<path>/` a JSON 404) and `discovery_routes` (one `/.well-known` Mount plus the bare prefix, JSON 404s) |
 | `src/mcp_core/store.py` | the store Protocol (`Store[A, G]`, `Tx[A, G]`): the rows and single statements an app's SQL implements, and the rules each must hold; `Lifetimes` |
-| `src/mcp_core/grants.py` | `Grants`, the order over the store: the consent's code, the exchange (account locked, then the code claimed), the refresh (one keyed rotation, reuse revokes), the bearer check, revoke, the lazy prunes; PKCE S256 |
+| `src/mcp_core/grants.py` | `Grants`, the order over the store: the consent's code, the exchange (account locked, then the code claimed, then the checks and the app's bar on the row), the refresh (one keyed rotation, reuse revokes), the static mint, the bearer check, revoke, the lazy prunes; PKCE S256 |
 | `src/mcp_core/testing/` | extra `[testing]`: `conformance.StoreConformance`, the suite a consumer subclasses with its `harness` fixture; `harness.py`, the harness Protocol and the barrier that races two real transactions |
 | `src/mcp_core/errors.py` | JSON-RPC codes and their HTTP statuses, `ProtocolError`, `ToolError`, RFC 6749 errors and `OAuthRefusal` |
-| `tests/db/` | the suite against the reference store (psycopg 3, plain SQL), and broken stores that each fail the race, lock-order or clock test they break; `make ci-db` |
+| `tests/db/` | the suite against the reference store (psycopg 3, plain SQL), and broken stores that each fail the race, lock-order, bar, cap, prune or clock test they break, for that test's own reason (`match`); `make ci-db` |
 | `tests/unit/` | hermetic tests; `outbound` is tested through its `resolve` and `connection_pool` seams, never the network; `demo_app.py` is a consumer on the adapter, which `test_interop.py` drives with the SDK client in-process and over a loopback socket |
 | `scripts/ci/` | the gate plan (`gate_plan.sh`), the hook steps (`hooks.conf`), the layer stack and structure rules |
 | `devkit/` | pinned delivery tooling, materialized from `.devkit-rev`, never edited here |

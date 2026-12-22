@@ -8,15 +8,29 @@ the app's real Postgres (mcp_core.testing.conformance):
   exchange, consent and mint of one account serialises on it, so a cap counted under it holds
   at the insert. It is taken BEFORE any code or token row of the account, which is account
   deletion's order (PD-0020): an `ON DELETE CASCADE` locks the account row, then its children.
-- `claim_code` and `rotate` are ONE conditional UPDATE each, keyed by the hash, whose WHERE
-  names only the row's own columns: Postgres rechecks those on the row a racing transaction
-  committed, so the loser matches nothing (a join or `id IN (subquery)` is not rechecked).
+- `rotate`, `retire`, `revoke`, `touch` and `find_token` never lock the account row, foreign-key
+  checks included (a retired hash's FK to the account takes `FOR KEY SHARE` on it): they hold a
+  token row, and an account deletion holds the account while it waits on that row, a deadlock.
+- `rotate` is ONE conditional UPDATE keyed by the hash, whose WHERE names only the row's own
+  columns: Postgres rechecks those on the row a racing transaction committed, so the loser
+  matches nothing (a join or `id IN (subquery)` is not rechecked).
+- `claim_code` is one conditional UPDATE (unused and `expires_at > now`), so a used or expired
+  code changes nothing. Two claims of one code are serialised by the account lock taken before
+  it (and again by the UPDATE's recheck of `used_at`): the suite can fail only a store that
+  loses both.
 - `retire` keeps every generation a grant rotated away from, not only the last (closet#1295).
 - `count_toward_cap` counts the account's live tokens (static ones too): not revoked, not
-  expired, not idle (a grant whose last use is `idle_cutoff` or older), of the account's
-  current credential, and without `except_client`'s grant, which a reconnect replaces.
+  expired, not idle (a grant whose last use is `idle_cutoff` or older; a static token never
+  idles), of the account's current credential, and without `except_client`'s grant, which a
+  reconnect replaces.
 - `replace_grant` revokes the client's unrevoked grants of the account and inserts the new one
   in a savepoint: a label another token holds undoes both and answers None.
+- `code_allowed`, `Rotated.allowed` and `Token.allowed` are the app's own bar on the ROW (kitchen:
+  the account still a member of the space the code or grant was made in), read without a lock. An
+  app with no such bar answers True.
+- A prune never waits: it deletes only the rows it can lock now (`DELETE ... WHERE key IN
+  (SELECT key ... FOR UPDATE SKIP LOCKED)`). A plain DELETE waits on a row an account deletion
+  holds, and deadlocks with it when each holds a row the other wants.
 - Time is a parameter, never the database's `now()`: the clock-shifted gate tiers move only the
   process clock, and a test's clock is not the database's.
 
@@ -88,6 +102,20 @@ class NewCode[A]:
 
 
 @dataclass(frozen=True)
+class NewStatic[A]:
+    """A static token (no client, no refresh, no access hour): it lives until `expires_at` (None:
+    until revoked) and never idles. The app's own columns (kitchen's space) are the store's."""
+
+    token_hash: str
+    account: A
+    label: str
+    scope: str
+    fingerprint: str
+    created_at: datetime
+    expires_at: datetime | None
+
+
+@dataclass(frozen=True)
 class Spent[G]:
     """A code a claim found already used, and the grant it minted (None: its exchange refused)."""
 
@@ -133,11 +161,13 @@ class Rotation:
 
 @dataclass(frozen=True)
 class Rotated[G]:
-    """The rotated grant, with its stamp and its account as they are after the UPDATE."""
+    """The rotated grant, with its stamp and its account as they are after the UPDATE, and
+    whether the app's bar still allows its row (`allowed`, store.py)."""
 
     grant: GrantRow[G]
     fingerprint: str
     account: Account
+    allowed: bool
 
 
 @dataclass(frozen=True)
@@ -153,7 +183,8 @@ class RefreshHolder[G]:
 @dataclass(frozen=True)
 class Token[A, G]:
     """A token in force, as `find_token` read it: not revoked, not expired, its access hour not
-    past; with its account's current state, which grants.authenticate judges."""
+    past; with its account's current state and whether the app's bar still allows its row,
+    which grants.authenticate judges."""
 
     id: G
     account: A
@@ -163,6 +194,7 @@ class Token[A, G]:
     fingerprint: str
     last_seen: datetime
     holder: Account
+    allowed: bool
 
 
 class Tx[A, G](Protocol):
@@ -178,6 +210,11 @@ class Tx[A, G](Protocol):
         """Set used_at where unused and `expires_at > now`; whether one row changed."""
         ...
 
+    async def code_allowed(self, code_hash: str) -> bool:
+        """Whether the app's own bar still allows the code's row (store.py); True for an app
+        with none."""
+        ...
+
     async def spent_code(self, code_hash: str) -> Spent[G] | None:
         """The code if used (with the grant it minted), else None."""
         ...
@@ -186,7 +223,9 @@ class Tx[A, G](Protocol):
 
     async def insert_code(self, code: NewCode[A]) -> None: ...
 
-    async def prune_codes(self, expired_before: datetime) -> int: ...
+    async def prune_codes(self, expired_before: datetime) -> int:
+        """Delete the codes that expired before `expired_before` and no transaction holds."""
+        ...
 
     async def count_toward_cap(
         self,
@@ -204,6 +243,8 @@ class Tx[A, G](Protocol):
         ...
 
     async def replace_grant(self, grant: NewGrant[A]) -> GrantRow[G] | None: ...
+
+    async def insert_static(self, token: NewStatic[A]) -> GrantRow[G]: ...
 
     async def rotate(self, rotation: Rotation) -> Rotated[G] | None: ...
 
@@ -230,7 +271,8 @@ class Tx[A, G](Protocol):
         ...
 
     async def prune_retired(self, revoked_before: datetime) -> int:
-        """Delete the retired refresh hashes of grants revoked before `revoked_before`."""
+        """Delete the retired refresh hashes of grants revoked before `revoked_before` that no
+        transaction holds."""
         ...
 
 

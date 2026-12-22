@@ -94,17 +94,24 @@ parameters (`now`, the app's clock); a store never reads the database's `now()`.
 - **The fingerprint** is the app's opaque stamp of the credential (a password hash's digest, an
   SSO credential's epoch), read by `lock_account` and `find_token`; a new one ends every code and
   token of the old.
+- **A bar on the row** (kitchen: still a member of the code's or grant's space) is
+  `Tx.code_allowed`, `Rotated.allowed` and `Token.allowed`, plain reads: a refused exchange spends
+  the code, a refused refresh revokes the grant, a refused bearer is a 401. No bar: answer True.
+- **Static tokens** are minted by `Grants.mint_static` (the cap, the label and the credential, as a
+  grant's); the app's CLI or settings page calls it, never its own INSERT.
+- **Prunes never wait:** `DELETE ... WHERE key IN (SELECT key ... FOR UPDATE SKIP LOCKED)`.
 - **Sync Django:** the whole transaction and its ops run inside ONE
   `sync_to_async(thread_sensitive=True)` call, so `atomic()` and the queries share a thread. Under
   `ATOMIC_REQUESTS` the block is a savepoint of the request's transaction, so the view must not
   turn a refusal into an exception (the claim must commit). The suite needs real commits on
   several connections: never a `TestCase`.
-- **Postgres 14 or newer** (the suite runs here on 18).
+- **Tested on Postgres 18** (production 18.6); no older major is tested.
 
 **Proving it:** install `mcp-core[testing]` and subclass the suite in the db tier:
 
 ```python
 from mcp_core.testing.conformance import StoreConformance
+from mcp_core.testing.harness import HarnessFactory
 
 class TestAppStore(StoreConformance):
     @pytest.fixture
@@ -114,9 +121,9 @@ class TestAppStore(StoreConformance):
 
 The factory is opened inside the suite's own event loop (each test runs `asyncio.run`), so it
 opens its pool there, and empties the tables. Its harness gives `store`, `create_account`,
-`change_credential`, `deactivate`, the app's real `delete_account` and `lock_waiters`. That
-`LOCK_WAITERS_SQL` count must see other sessions: the test role is the store's, or has
-`pg_read_all_stats`. `tests/db/reference_store.py` is a worked example in plain SQL.
+`change_credential`, `deactivate`, `disallow` (the bar; False skips its tests), the app's real
+`delete_account` and `lock_waiters`. That `LOCK_WAITERS_SQL` count (sessions the held transaction
+blocks) must see other sessions: the test role is the store's, or has `pg_read_all_stats`. `tests/db/reference_store.py` is a worked example in plain SQL.
 
 ## Commands
 Every check is one Makefile `ci-*` target; the hooks and the plan call them and nothing else.

@@ -1,11 +1,17 @@
-"""grants.py's pure parts. Everything that reads a store is the conformance suite's, run against
-the reference store on a real Postgres (tests/db)."""
+"""grants.py's pure parts, and the exchange's order of statements over a fake store. What each
+statement holds is the conformance suite's, run against the reference store on a real Postgres
+(tests/db)."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 import pytest
 
-from mcp_core.errors import ConfigError
-from mcp_core.grants import Grants, Issued, pkce_matches
-from mcp_core.store import GrantRow
+from mcp_core.errors import ConfigError, OAuthRefusal
+from mcp_core.grants import NOT_ALLOWED, Grants, Issued, pkce_matches
+from mcp_core.store import Account, Code, GrantRow
+from mcp_core.token_request import CodeExchange
 
 # RFC 7636 appendix B.
 VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -52,3 +58,83 @@ def test_the_answer_states_the_grants_scope_and_hides_the_secrets_from_repr():
         "scope": "mcp:read",
     }
     assert "acc_x" not in repr(issued) and "ref_y" not in repr(issued)
+
+
+AUDIENCE = "https://x.test/mcp"
+CLIENT = "https://agent.test/client.json"
+REDIRECT = "https://agent.test/callback"
+NOW = datetime(2101, 1, 1, tzinfo=UTC)
+
+
+class _RecordingStore:
+    """Answers each Tx op from `answers` and records its name, with each transaction's bounds."""
+
+    def __init__(self, **answers):
+        self.calls = []
+        self.answers = {
+            "prune_retired": 0,
+            "find_code": Code(1, CLIENT, REDIRECT, CHALLENGE, AUDIENCE, "stamp"),
+            "lock_account": Account("stamp", active=True),
+            "claim_code": True,
+            "code_allowed": True,
+            "count_toward_cap": 0,
+            "replace_grant": GrantRow(7, "mcp:read", "Agent"),
+            "record_grant": None,
+            **answers,
+        }
+
+    @asynccontextmanager
+    async def transaction(self):
+        self.calls.append("begin")
+        yield self
+        self.calls.append("commit")
+
+    def __getattr__(self, op):
+        async def call(*args, **kwargs):
+            self.calls.append(op)
+            return self.answers[op]
+
+        return call
+
+
+def _exchange(store, verifier=VERIFIER):
+    grants = Grants(store=store, audience=AUDIENCE, access_prefix="a_", refresh_prefix="r_")
+    request = CodeExchange(
+        code="c", client_id=CLIENT, redirect_uri=REDIRECT, code_verifier=verifier, resource=AUDIENCE
+    )
+    return asyncio.run(grants.exchange(request, NOW))
+
+
+CLAIMED = ["begin", "prune_retired", "commit", "begin", "find_code", "lock_account", "claim_code"]
+
+
+def test_the_exchange_locks_then_claims_then_checks_then_mints():
+    """PD-0020's order: the prune in its own transaction; the account locked before the code is
+    claimed; the app's bar after the checks that need no statement; the cap, then the mint."""
+    store = _RecordingStore()
+    assert isinstance(_exchange(store), Issued)
+    assert store.calls == [
+        *CLAIMED,
+        "code_allowed",
+        "count_toward_cap",
+        "replace_grant",
+        "record_grant",
+        "commit",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answers", "verifier", "reason", "after_claim"),
+    [
+        ({}, "x" * 43, "PKCE mismatch", []),
+        ({"lock_account": Account("stamp", active=False)}, VERIFIER, "account inactive", []),
+        ({"code_allowed": False}, VERIFIER, NOT_ALLOWED, ["code_allowed"]),
+        ({"count_toward_cap": 20}, VERIFIER, "tokens full", ["code_allowed", "count_toward_cap"]),
+    ],
+)
+def test_a_refusal_after_the_claim_stops_there_and_commits(answers, verifier, reason, after_claim):
+    """The claim commits whatever refuses after it (one attempt), and nothing is read past it."""
+    store = _RecordingStore(**answers)
+    outcome = _exchange(store, verifier)
+    assert isinstance(outcome, OAuthRefusal) and outcome.reason == reason, outcome
+    assert store.calls == [*CLAIMED, *after_claim, "commit"]

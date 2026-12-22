@@ -136,3 +136,20 @@ refusal at its return. `StoreConformance` tests are sync and `asyncio.run` their
 opened inside that loop.
 **Consequence**: extra `[testing]` is pytest only; `tests/db` (psycopg 3, dev-only) on
 `throwaway_pg.sh`.
+
+## 2026-12-22 — A bar on the row, static mints and non-waiting prunes in the store (#7 review)
+**Why**: kitchen refuses a grant whose user left its space (`_membership`, `_member_refusal`);
+static tokens must count toward the cap (Codex on #7); a prune waiting on a deletion's rows deadlocks.
+**Decision**: `Tx.code_allowed` after the checks, `Rotated.allowed` (refuse, revoke this grant),
+`Token.allowed`; `Grants.mint_static` under the account lock; prunes `FOR UPDATE SKIP LOCKED`;
+rotate/retire/revoke/touch/find_token never lock the account, FK checks included. Each has a suite
+test and a broken store; `Harness.disallow` returns False for an app with no bar (tests skip).
+**Consequence**: kitchen's membership is its `code_allowed`/`allowed` SQL; its CLI mints through core.
+
+## 2026-12-22 — The claim compares the process clock, not PD-0020's "database clock"
+**Why**: PD-0020 says a code's expiry is checked against the database clock. The gate's clock-shift
+tiers move only the process clock, so a store reading `now()` would be untested there
+and drift from the `now` every other check uses.
+**Decision**: every store statement takes `now` as a parameter, the claim's `expires_at > now`
+included; the suite fails a store that reads `now()` at either epoch.
+**Consequence**: owner: PD-0020 amendment needed.

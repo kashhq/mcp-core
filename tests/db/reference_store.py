@@ -4,6 +4,11 @@ against its own schema; this one is never shipped.
 
 Its account deletion is one `DELETE FROM account`: the foreign keys cascade, so the account row
 is locked first, then its codes and tokens, the order grants.py takes them in.
+
+Its bar on a row (store.py) is a team, kitchen's space by another name: a code and a token carry
+the team the account was in at consent, and are allowed while the account is still a member.
+Each harness runs in a Postgres schema of its own (`namespace`), so a broken store may change a
+table (test_broken_stores.py) without touching the reference's.
 """
 
 import secrets
@@ -23,6 +28,7 @@ from mcp_core.store import (
     GrantRow,
     NewCode,
     NewGrant,
+    NewStatic,
     RefreshHolder,
     Rotated,
     Rotation,
@@ -32,15 +38,30 @@ from mcp_core.store import (
 )
 from mcp_core.testing.harness import LOCK_WAITERS_SQL
 
+# The retired family: its own statement, so a broken store can swap it (test_broken_stores.py).
+RETIRED = """
+CREATE TABLE oauth_retired_refresh (
+    refresh_hash text PRIMARY KEY,
+    token_id bigint NOT NULL REFERENCES agent_token (id) ON DELETE CASCADE,
+    retired_at timestamptz NOT NULL
+);
+"""
 SCHEMA = """
 CREATE TABLE account (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     fingerprint text NOT NULL,
-    active boolean NOT NULL DEFAULT true
+    active boolean NOT NULL DEFAULT true,
+    team text NOT NULL
+);
+CREATE TABLE membership (
+    account_id bigint NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    team text NOT NULL,
+    PRIMARY KEY (account_id, team)
 );
 CREATE TABLE agent_token (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     account_id bigint NOT NULL REFERENCES account (id) ON DELETE CASCADE,
+    team text NOT NULL,
     label text NOT NULL,
     scope text NOT NULL,
     token_hash text NOT NULL UNIQUE,
@@ -65,6 +86,7 @@ CREATE TABLE oauth_code (
     redirect_uri text NOT NULL,
     code_challenge text NOT NULL,
     resource text NOT NULL,
+    team text NOT NULL,
     label text NOT NULL,
     scope text NOT NULL,
     fingerprint text NOT NULL,
@@ -74,13 +96,8 @@ CREATE TABLE oauth_code (
     token_id bigint REFERENCES agent_token (id) ON DELETE SET NULL
 );
 CREATE INDEX oauth_code_expires ON oauth_code (expires_at);
-CREATE TABLE oauth_retired_refresh (
-    refresh_hash text PRIMARY KEY,
-    token_id bigint NOT NULL REFERENCES agent_token (id) ON DELETE CASCADE,
-    retired_at timestamptz NOT NULL
-);
 """
-TABLES = "account, agent_token, oauth_code, oauth_retired_refresh"
+TABLES = "account, membership, agent_token, oauth_code, oauth_retired_refresh"
 
 # A token the cap counts, beside the account and fingerprint: live (not revoked, not expired),
 # not idle (a static token never idles), and not `except`'s grant when one is named.
@@ -90,6 +107,15 @@ _COUNTED = """
     AND (client_id IS NULL OR COALESCE(last_used_at, created_at) > %(idle_cutoff)s)
     AND (%(except)s::text IS NULL OR client_id IS DISTINCT FROM %(except)s)
 """
+
+
+# Whether the bar allows a row (alias `row`, with account_id and team): its account is still a
+# member of its team. A plain read: it never locks the account (store.py).
+def _allowed(row: str) -> str:
+    return (
+        f"EXISTS (SELECT 1 FROM membership m WHERE m.account_id = {row}.account_id"
+        f" AND m.team = {row}.team)"
+    )
 
 
 @dataclass(frozen=True)
@@ -130,6 +156,13 @@ class ReferenceTx:
         )
         return claimed == 1
 
+    async def code_allowed(self, code_hash: str) -> bool:
+        row = await self._one(
+            f"SELECT {_allowed('c')} FROM oauth_code c WHERE c.code_hash = %s", (code_hash,)
+        )
+        assert row is not None
+        return row[0]
+
     async def spent_code(self, code_hash: str) -> Spent[int] | None:
         row = await self._one(
             "SELECT token_id FROM oauth_code WHERE code_hash = %s AND used_at IS NOT NULL",
@@ -143,13 +176,13 @@ class ReferenceTx:
         )
 
     async def insert_code(self, code: NewCode[int]) -> None:
+        # The team is the app's own column: the account's at consent.
         await self.conn.execute(
             "INSERT INTO oauth_code (code_hash, account_id, client_id, redirect_uri,"
-            " code_challenge, resource, label, scope, fingerprint, created_at, expires_at)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            " code_challenge, resource, team, label, scope, fingerprint, created_at, expires_at)"
+            " SELECT %s, id, %s, %s, %s, %s, team, %s, %s, %s, %s, %s FROM account WHERE id = %s",
             (
                 code.code_hash,
-                code.account,
                 code.client_id,
                 code.redirect_uri,
                 code.code_challenge,
@@ -159,11 +192,17 @@ class ReferenceTx:
                 code.fingerprint,
                 code.created_at,
                 code.expires_at,
+                code.account,
             ),
         )
 
     async def prune_codes(self, expired_before: datetime) -> int:
-        return await self._count("DELETE FROM oauth_code WHERE expires_at < %s", (expired_before,))
+        # SKIP LOCKED: a code an exchange or an account deletion holds waits for the next prune.
+        return await self._count(
+            "DELETE FROM oauth_code WHERE code_hash IN (SELECT code_hash FROM oauth_code"
+            " WHERE expires_at < %s FOR UPDATE SKIP LOCKED)",
+            (expired_before,),
+        )
 
     async def count_toward_cap(
         self,
@@ -222,12 +261,31 @@ class ReferenceTx:
             params,
         )
         row = await self._one(
-            "INSERT INTO agent_token (account_id, label, scope, token_hash, fingerprint,"
+            "INSERT INTO agent_token (account_id, team, label, scope, token_hash, fingerprint,"
             " created_at, client_id, access_expires_at, refresh_hash)"
-            " SELECT account_id, label, scope, %(token)s, %(fingerprint)s, %(now)s, %(client)s,"
-            " %(access_expires)s, %(refresh)s FROM oauth_code WHERE code_hash = %(code)s"
-            " RETURNING id, scope, label",
+            " SELECT account_id, team, label, scope, %(token)s, %(fingerprint)s, %(now)s,"
+            " %(client)s, %(access_expires)s, %(refresh)s FROM oauth_code"
+            " WHERE code_hash = %(code)s RETURNING id, scope, label",
             params,
+        )
+        assert row is not None
+        return GrantRow(*row)
+
+    async def insert_static(self, token: NewStatic[int]) -> GrantRow[int]:
+        row = await self._one(
+            "INSERT INTO agent_token (account_id, team, label, scope, token_hash, fingerprint,"
+            " created_at, expires_at)"
+            " SELECT id, team, %s, %s, %s, %s, %s, %s FROM account WHERE id = %s"
+            " RETURNING id, scope, label",
+            (
+                token.label,
+                token.scope,
+                token.token_hash,
+                token.fingerprint,
+                token.created_at,
+                token.expires_at,
+                token.account,
+            ),
         )
         assert row is not None
         return GrantRow(*row)
@@ -241,18 +299,22 @@ class ReferenceTx:
             " WHERE refresh_hash = %(presented)s AND client_id = %(client)s AND revoked_at IS NULL"
             " AND (expires_at IS NULL OR expires_at > %(now)s)"
             " AND COALESCE(last_used_at, created_at) > %(idle_cutoff)s"
-            " RETURNING id, scope, label, fingerprint, account_id",
+            " RETURNING id, scope, label, fingerprint",
             _rotation_params(rotation),
         )
         return None if row is None else await self._rotated(row)
 
     async def _rotated(self, row: tuple[Any, ...]) -> Rotated[int]:
-        grant_id, scope, label, fingerprint, account = row
+        """The rotated row's account and bar, read after the UPDATE and without a lock."""
+        grant_id, scope, label, fingerprint = row
         holder = await self._one(
-            "SELECT fingerprint, active FROM account WHERE id = %s", (account,)
+            f"SELECT a.fingerprint, a.active, {_allowed('t')}"
+            " FROM agent_token t JOIN account a ON a.id = t.account_id WHERE t.id = %s",
+            (grant_id,),
         )
         assert holder is not None
-        return Rotated(GrantRow(grant_id, scope, label), fingerprint, Account(*holder))
+        *account, allowed = holder
+        return Rotated(GrantRow(grant_id, scope, label), fingerprint, Account(*account), allowed)
 
     async def retire(self, presented_hash: str, grant: int, now: datetime) -> None:
         await self.conn.execute(
@@ -292,7 +354,7 @@ class ReferenceTx:
     async def find_token(self, token_hash: str, now: datetime) -> Token[int, int] | None:
         row = await self._one(
             "SELECT t.id, t.account_id, t.label, t.scope, t.client_id, t.fingerprint,"
-            " COALESCE(t.last_used_at, t.created_at), a.fingerprint, a.active"
+            f" COALESCE(t.last_used_at, t.created_at), a.fingerprint, a.active, {_allowed('t')}"
             " FROM agent_token t JOIN account a ON a.id = t.account_id"
             " WHERE t.token_hash = %(hash)s AND t.revoked_at IS NULL"
             " AND (t.expires_at IS NULL OR t.expires_at > %(now)s)"
@@ -301,8 +363,8 @@ class ReferenceTx:
         )
         if row is None:
             return None
-        *token, holder_fingerprint, active = row
-        return Token(*token, holder=Account(holder_fingerprint, active))
+        *token, holder_fingerprint, active, allowed = row
+        return Token(*token, holder=Account(holder_fingerprint, active), allowed=allowed)
 
     async def touch(self, token: int, now: datetime, stale_before: datetime) -> None:
         await self.conn.execute(
@@ -313,8 +375,9 @@ class ReferenceTx:
 
     async def prune_retired(self, revoked_before: datetime) -> int:
         return await self._count(
-            "DELETE FROM oauth_retired_refresh r USING agent_token t"
-            " WHERE t.id = r.token_id AND t.revoked_at < %s",
+            "DELETE FROM oauth_retired_refresh WHERE refresh_hash IN (SELECT r.refresh_hash"
+            " FROM oauth_retired_refresh r JOIN agent_token t ON t.id = r.token_id"
+            " WHERE t.revoked_at < %s FOR UPDATE OF r SKIP LOCKED)",
             (revoked_before,),
         )
 
@@ -357,8 +420,11 @@ class ReferenceHarness:
             return await cursor.fetchone() if cursor.description else None
 
     async def create_account(self) -> int:
+        team = secrets.token_hex(4)
         row = await self._run(
-            "INSERT INTO account (fingerprint) VALUES (%s) RETURNING id", (_fingerprint(),)
+            "WITH a AS (INSERT INTO account (fingerprint, team) VALUES (%s, %s) RETURNING id)"
+            " INSERT INTO membership (account_id, team) SELECT id, %s FROM a RETURNING account_id",
+            (_fingerprint(), team, team),
         )
         assert row is not None
         return row[0]
@@ -370,6 +436,10 @@ class ReferenceHarness:
 
     async def deactivate(self, account: int) -> None:
         await self._run("UPDATE account SET active = false WHERE id = %s", (account,))
+
+    async def disallow(self, account: int) -> bool:
+        await self._run("DELETE FROM membership WHERE account_id = %s", (account,))
+        return True
 
     async def delete_account(self, account: int) -> None:
         await self._run("DELETE FROM account WHERE id = %s", (account,))
@@ -384,18 +454,26 @@ def _fingerprint() -> str:
     return secrets.token_hex(8)
 
 
-async def create_schema(url: str) -> None:
+REFERENCE = "reference"
+
+
+async def create_schema(url: str, namespace: str = REFERENCE, retired: str = RETIRED) -> None:
+    """The tables, made afresh in `namespace` (a Postgres schema); `retired` is the retired
+    family's table."""
     async with await AsyncConnection.connect(url, autocommit=True) as conn:
-        await conn.execute(
-            "DROP TABLE IF EXISTS oauth_retired_refresh, oauth_code, agent_token, account"
-        )
-        await conn.execute(SCHEMA)
+        await conn.execute(f"DROP SCHEMA IF EXISTS {namespace} CASCADE")
+        await conn.execute(f"CREATE SCHEMA {namespace}")
+        await conn.execute(f"SET search_path TO {namespace}")
+        await conn.execute(SCHEMA + retired)
 
 
 @asynccontextmanager
-async def opened(url: str, tx: type[ReferenceTx] = ReferenceTx) -> AsyncIterator[ReferenceHarness]:
-    """A harness on an emptied database, its pool closed after."""
-    async with AsyncConnectionPool(url, min_size=1, max_size=6, open=False) as pool:
+async def opened(
+    url: str, tx: type[ReferenceTx] = ReferenceTx, namespace: str = REFERENCE
+) -> AsyncIterator[ReferenceHarness]:
+    """A harness on the emptied tables of `namespace`, its pool closed after."""
+    options = {"options": f"-c search_path={namespace}"}
+    async with AsyncConnectionPool(url, min_size=1, max_size=6, open=False, kwargs=options) as pool:
         async with pool.connection() as conn:
             await conn.execute(f"TRUNCATE {TABLES} RESTART IDENTITY")
         yield ReferenceHarness(ReferenceStore(pool, tx))

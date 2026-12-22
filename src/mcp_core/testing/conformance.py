@@ -4,6 +4,9 @@ real Postgres through grants.Grants, the orchestration the app runs in productio
 A consumer subclasses `StoreConformance` in its db tier and gives it a `harness` fixture
 returning a `harness.HarnessFactory` (README "Adopting", the store):
 
+    from mcp_core.testing.conformance import StoreConformance
+    from mcp_core.testing.harness import HarnessFactory
+
     class TestAppStore(StoreConformance):
         @pytest.fixture
         def harness(self) -> HarnessFactory[UUID, UUID]:
@@ -28,14 +31,24 @@ from mcp_core.consent import AuthorizeRequest
 from mcp_core.errors import INVALID_GRANT, OAuthRefusal
 from mcp_core.grants import (
     LABEL_IN_USE,
+    NOT_ALLOWED,
     TOKENS_FULL,
     Consent,
     ConsentRefused,
     Grants,
     Issued,
+    StaticToken,
 )
 from mcp_core.store import Lifetimes, Token
-from mcp_core.testing.harness import Harness, HarnessFactory, Pause, PausingStore, race, run
+from mcp_core.testing.harness import (
+    NEVER_WAITED,
+    Harness,
+    HarnessFactory,
+    Pause,
+    PausingStore,
+    race,
+    run,
+)
 from mcp_core.token_request import CodeExchange, RefreshRequest
 
 AUDIENCE = "https://mcp.example.test/mcp"
@@ -138,8 +151,35 @@ class World[A, G]:
         request = RefreshRequest(refresh_token=token, client_id=client(n), resource=None)
         return await (grants or self.grants).refresh(request, at or self.epoch)
 
-    async def authenticate(self, issued_: Issued[G], at: datetime) -> Token[A, G] | None:
-        return await self.grants.authenticate(issued_.access_token, at)
+    async def authenticate(
+        self, token: Issued[G] | StaticToken[G], at: datetime
+    ) -> Token[A, G] | None:
+        secret = token.access_token if isinstance(token, Issued) else token.secret
+        return await self.grants.authenticate(secret, at)
+
+    async def mint_static(
+        self,
+        account: A,
+        *,
+        label: str = "Shell",
+        at: datetime | None = None,
+        expires_at: datetime | None = None,
+        grants: Grants[A, G] | None = None,
+    ) -> StaticToken[G] | ConsentRefused:
+        return await (grants or self.grants).mint_static(
+            account, at or self.epoch, label=label, scope=SCOPE, expires_at=expires_at
+        )
+
+    async def static(self, account: A, **kwargs: Any) -> StaticToken[G]:
+        minted = await self.mint_static(account, **kwargs)
+        assert isinstance(minted, StaticToken), f"expected a static token, got {minted!r}"
+        return minted
+
+    async def disallow(self, account: A) -> None:
+        """The app's bar now refuses the account's rows; the test is skipped for an app with no
+        such bar."""
+        if not await self.harness.disallow(account):
+            pytest.skip("the app has no bar on a code's or grant's row")
 
     async def live(self, account: A, at: datetime | None = None) -> int:
         """The account's tokens the cap counts at `at`."""
@@ -155,14 +195,16 @@ class World[A, G]:
             )
 
 
+# A test's failure names what it expected, so a broken store's test (tests/db) can match it.
 def issued[G](outcome: Issued[G] | OAuthRefusal[G]) -> Issued[G]:
-    assert isinstance(outcome, Issued), outcome
+    assert isinstance(outcome, Issued), f"expected a grant, got {outcome!r}"
     return outcome
 
 
 def refused[G](outcome: Issued[G] | OAuthRefusal[G], reason: str) -> OAuthRefusal[G]:
-    assert isinstance(outcome, OAuthRefusal), outcome
-    assert (outcome.error, outcome.reason) == (INVALID_GRANT, reason), outcome
+    expected = f"expected refusal {reason!r}, got {outcome!r}"
+    assert isinstance(outcome, OAuthRefusal), expected
+    assert (outcome.error, outcome.reason) == (INVALID_GRANT, reason), expected
     return outcome
 
 
@@ -254,7 +296,7 @@ class StoreConformance:
         assert retry.token_id is None
         assert await w.live(account) == 0
 
-    @pytest.mark.parametrize("cause", ["credential", "inactive", "cap", "label"])
+    @pytest.mark.parametrize("cause", ["credential", "inactive", "disallowed", "cap", "label"])
     @conformance
     @staticmethod
     async def test_every_refusal_after_the_claim_spends_the_code(
@@ -287,15 +329,16 @@ class StoreConformance:
         account = await w.harness.create_account()
         code = await w.code(account)
         held, pause = w.pausing("claim_code")
-        first, second = await race(
+        raced = await race(
             w.harness,
             pause,
             w.exchange(code, grants=held),
             lambda: w.exchange(code, at=w.at(seconds=1)),
         )
-        grant = issued(first)
-        assert refused(second, "code reuse").token_id == grant.grant.id
+        grant = issued(raced.first)
+        assert refused(raced.second, "code reuse").token_id == grant.grant.id
         assert await w.authenticate(grant, w.at(seconds=2)) is None
+        assert raced.waited, NEVER_WAITED
 
     @pytest.mark.parametrize("held_after", ["find_code", "lock_account"])
     @conformance
@@ -310,17 +353,17 @@ class StoreConformance:
         account = await w.harness.create_account()
         code = await w.code(account)
         held, pause = w.pausing(held_after)
-        exchanged, _ = await race(
+        raced = await race(
             w.harness,
             pause,
             w.exchange(code, grants=held),
             lambda: w.harness.delete_account(account),
-            must_wait=held_after == "lock_account",
         )
         if held_after == "find_code":
-            refused(exchanged, "unknown code")
+            refused(raced.first, "unknown code")
         else:
-            assert await w.authenticate(issued(exchanged), w.at(seconds=1)) is None
+            assert await w.authenticate(issued(raced.first), w.at(seconds=1)) is None
+            assert raced.waited, NEVER_WAITED
 
     @conformance
     @staticmethod
@@ -331,6 +374,25 @@ class StoreConformance:
         await w.code(account, n=3, at=w.at(days=1, seconds=121))  # prunes what expired a day ago
         refused(await w.exchange(old, n=1, at=w.at(days=1, seconds=122)), "unknown code")
         refused(await w.exchange(recent, n=2, at=w.at(days=1, seconds=122)), "expired code")
+
+    @conformance
+    @staticmethod
+    async def test_a_prune_skips_a_code_another_transaction_holds(w: World[Any, Any]) -> None:
+        """A prune never waits (store.py): a code another transaction holds (here an exchange's
+        claim, in production an account deletion's cascade) is left for the next prune. A plain
+        DELETE waits on it, and deadlocks with a deletion when each holds a row the other wants."""
+        account, other = await w.harness.create_account(), await w.harness.create_account()
+        code = await w.code(account)
+        held, pause = w.pausing("claim_code")
+        raced = await race(
+            w.harness,
+            pause,
+            w.exchange(code, grants=held),
+            lambda: w.consent(other, at=w.at(days=2)),  # its prune's cutoff passes the held code
+        )
+        issued(raced.first)
+        assert isinstance(raced.second, str), raced.second
+        assert not raced.waited, "a prune waited on a code another transaction holds"
 
     # ---------------------------------------------------------------- rotation (PD-0021)
 
@@ -384,16 +446,35 @@ class StoreConformance:
         account = await w.harness.create_account()
         grant = await w.connect(account)
         held, pause = w.pausing("rotate")
-        won, lost = await race(
+        raced = await race(
             w.harness,
             pause,
             w.refresh(grant.refresh_token, at=w.at(minutes=1), grants=held),
             lambda: w.refresh(grant.refresh_token, at=w.at(minutes=1)),
         )
-        winner = issued(won)
-        assert refused(lost, "refresh reuse").token_id == grant.grant.id
+        winner = issued(raced.first)
+        assert refused(raced.second, "refresh reuse").token_id == grant.grant.id
         assert await w.authenticate(winner, w.at(minutes=2)) is None
         refused(await w.refresh(winner.refresh_token, at=w.at(minutes=2)), "revoked grant")
+        assert raced.waited, NEVER_WAITED
+
+    @conformance
+    @staticmethod
+    async def test_a_refresh_racing_account_deletion_does_not_deadlock(w: World[Any, Any]) -> None:
+        """Held after its UPDATE, the refresh holds the grant's row; the deletion holds the
+        account and waits on that row. What the refresh writes next (the retired hash) must not
+        lock the account, foreign-key checks included, or the two deadlock (store.py)."""
+        account = await w.harness.create_account()
+        grant = await w.connect(account)
+        held, pause = w.pausing("rotate")
+        raced = await race(
+            w.harness,
+            pause,
+            w.refresh(grant.refresh_token, at=w.at(minutes=1), grants=held),
+            lambda: w.harness.delete_account(account),
+        )
+        assert await w.authenticate(issued(raced.first), w.at(minutes=2)) is None
+        assert raced.waited, NEVER_WAITED
 
     @conformance
     @staticmethod
@@ -500,15 +581,16 @@ class StoreConformance:
         first_code = await w.code(account, n=limit)
         second_code = await w.code(account, n=limit + 1)
         held, pause = w.pausing("count_toward_cap")
-        first, second = await race(
+        raced = await race(
             w.harness,
             pause,
             w.exchange(first_code, n=limit, grants=held),
             lambda: w.exchange(second_code, n=limit + 1),
         )
-        issued(first)
-        refused(second, "tokens full")
+        issued(raced.first)
+        refused(raced.second, "tokens full")
         assert await w.live(account) == limit
+        assert raced.waited, NEVER_WAITED
 
     # ---------------------------------------------------------------- idle (PD-0021)
 
@@ -570,6 +652,28 @@ class StoreConformance:
 
     @conformance
     @staticmethod
+    async def test_a_grant_the_app_no_longer_allows_is_revoked_at_its_refresh(
+        w: World[Any, Any],
+    ) -> None:
+        account = await w.harness.create_account()
+        grant = await w.connect(account)
+        await w.disallow(account)
+        assert refused(
+            await w.refresh(grant.refresh_token, at=w.at(minutes=1)), NOT_ALLOWED
+        ).known_grant
+        refused(await w.refresh(grant.refresh_token, at=w.at(minutes=2)), "refresh reuse")
+        assert await w.live(account, w.at(minutes=2)) == 0
+
+    @conformance
+    @staticmethod
+    async def test_a_bearer_token_the_app_no_longer_allows_is_refused(w: World[Any, Any]) -> None:
+        account = await w.harness.create_account()
+        grant = await w.connect(account)
+        await w.disallow(account)
+        assert await w.authenticate(grant, w.at(minutes=1)) is None, "a disallowed row's token"
+
+    @conformance
+    @staticmethod
     async def test_a_deactivated_accounts_refresh_revokes_the_grant(w: World[Any, Any]) -> None:
         account = await w.harness.create_account()
         grant = await w.connect(account)
@@ -577,6 +681,97 @@ class StoreConformance:
         assert await w.authenticate(grant, w.at(minutes=1)) is None
         refused(await w.refresh(grant.refresh_token, at=w.at(minutes=1)), "account inactive")
         refused(await w.refresh(grant.refresh_token, at=w.at(minutes=2)), "refresh reuse")
+
+    @pytest.mark.parametrize("held_after", ["touch", "find_token"])
+    @conformance
+    @staticmethod
+    async def test_a_bearer_check_racing_account_deletion_does_not_deadlock(
+        w: World[Any, Any], held_after: str
+    ) -> None:
+        """Held after its touch, the check holds the token's row and the deletion waits on it.
+        Held after its read with the credential changed, the check goes on to lock the account
+        (the old credential's tokens are revoked under it): the read must have locked nothing,
+        so the deletion runs through and the check finds the account gone."""
+        account = await w.harness.create_account()
+        grant = await w.connect(account)
+        if held_after == "find_token":
+            await w.harness.change_credential(account)
+        held, pause = w.pausing(held_after)
+        checked = World(w.harness, held, w.epoch)
+        raced = await race(
+            w.harness,
+            pause,
+            checked.authenticate(grant, w.at(minutes=1)),
+            lambda: w.harness.delete_account(account),
+        )
+        assert (raced.first is not None) == (held_after == "touch"), raced.first
+        assert await w.authenticate(grant, w.at(minutes=2)) is None
+        if held_after == "touch":
+            assert raced.waited, NEVER_WAITED
+
+    # ---------------------------------------------------------------- static tokens (PD-0019)
+
+    @conformance
+    @staticmethod
+    async def test_a_static_token_counts_toward_the_cap_until_it_expires(
+        w: World[Any, Any],
+    ) -> None:
+        """A static token is counted, by a reconnect's count too (it has no client to be
+        excepted); expired, it is neither counted nor accepted."""
+        account = await w.harness.create_account()
+        limit = LIFETIMES.max_live
+        for n in range(1, limit):
+            await w.connect(account, n=n)
+        late = await w.code(account, n=limit)  # written below the limit
+        static = await w.static(account, expires_at=w.at(hours=1))
+        refused(await w.exchange(late, n=limit, at=w.at(minutes=1)), "tokens full")
+        assert await w.consent(account, n=limit + 1, at=w.at(minutes=1)) == ConsentRefused(
+            TOKENS_FULL
+        )
+        assert await w.authenticate(static, w.at(minutes=59)) is not None
+        assert await w.authenticate(static, w.at(hours=1)) is None
+        assert await w.live(account, w.at(hours=1)) == limit - 1
+        await w.connect(account, n=limit + 1, at=w.at(hours=1))
+
+    @conformance
+    @staticmethod
+    async def test_a_static_token_never_idles_and_ends_with_the_credential(
+        w: World[Any, Any],
+    ) -> None:
+        """Its label is held until a use after the credential change revokes it."""
+        account = await w.harness.create_account()
+        static = await w.static(account, label="Shell")
+        late = w.at(days=365)
+        assert await w.authenticate(static, late) is not None
+        assert await w.live(account, late) == 1
+        assert await w.consent(account, label="Shell", at=late) == ConsentRefused(LABEL_IN_USE)
+        assert await w.mint_static(account, label="Shell", at=late) == ConsentRefused(LABEL_IN_USE)
+        await w.harness.change_credential(account)
+        assert await w.live(account, late) == 0
+        assert await w.authenticate(static, late) is None
+        await w.static(account, label="Shell", at=late)
+
+    @conformance
+    @staticmethod
+    async def test_a_static_mint_racing_an_exchange_stays_within_the_cap(
+        w: World[Any, Any],
+    ) -> None:
+        account = await w.harness.create_account()
+        limit = LIFETIMES.max_live
+        for n in range(1, limit):
+            await w.connect(account, n=n)
+        code = await w.code(account, n=limit)
+        held, pause = w.pausing("count_toward_cap")
+        raced = await race(
+            w.harness,
+            pause,
+            w.exchange(code, n=limit, grants=held),
+            lambda: w.mint_static(account),
+        )
+        issued(raced.first)
+        assert raced.second == ConsentRefused(TOKENS_FULL), raced.second
+        assert await w.live(account) == limit
+        assert raced.waited, NEVER_WAITED
 
     # ---------------------------------------------------------------- lifetimes and the clock
 
@@ -636,6 +831,9 @@ async def _break_exchange[A, G](w: World[A, G], account: A, cause: str) -> str:
     if cause == "inactive":
         await w.harness.deactivate(account)
         return "account inactive"
+    if cause == "disallowed":
+        await w.disallow(account)
+        return NOT_ALLOWED
     if cause == "cap":
         for n in range(2, LIFETIMES.max_live + 2):
             await w.connect(account, n=n)

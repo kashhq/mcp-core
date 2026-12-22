@@ -25,9 +25,11 @@ framework views, its store's SQL and its config, and passes app values in (`prot
 `max_body_bytes`, the token request's `realm`). The map: [docs/architecture.md](docs/architecture.md).
 
 - **Lock order: the account row, then its codes and tokens**, in every writer (PD-0020; decisions
-  2026-12-22). A store statement takes no time from the database (`now()`): time is a parameter.
+  2026-12-22): `rotate`, `retire`, `revoke`, `touch` and `find_token` never lock the account row,
+  FK checks included, and a prune never waits (`SKIP LOCKED`). A store statement takes no time
+  from the database (`now()`): time is a parameter.
 - **A store rule an app's SQL can break** gets a `StoreConformance` test and a broken variant in
-  `tests/db/test_broken_stores.py` that fails it.
+  `tests/db/test_broken_stores.py` that fails it for that test's own reason (its `match`).
 
 - **This repo is public.** Nothing deployment-specific lands here: no host, tailnet or LAN
   name, private address, path, person or app config. Those stay in each consumer.
